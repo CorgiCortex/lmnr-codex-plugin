@@ -1,3 +1,4 @@
+import { CAPTURE_INSTRUCTIONS } from "./config.js";
 import type { Json, Row } from "./types.js";
 
 export interface SessionMetaInfo {
@@ -22,8 +23,22 @@ export interface ToolCall {
   outputTimestamp?: Json;
 }
 
+/**
+ * Model input that is not the user prompt (CODEX_LMNR_CAPTURE_INSTRUCTIONS):
+ * base instructions, developer messages and injected user-role context.
+ * `session_meta` marks base instructions taken from the session_meta row; Codex
+ * sends them as a developer message unless the rollout already records that
+ * message itself (`base_instructions`), which then supersedes it.
+ */
+export interface ContextMessage {
+  role: "developer" | "user";
+  text: string;
+  origin: "session_meta" | "base_instructions" | "message";
+}
+
 export type CodexEvent =
   | { kind: "session_meta"; meta: SessionMetaInfo; timestamp: Json }
+  | { kind: "context_message"; message: ContextMessage; timestamp: Json }
   | { kind: "turn_context"; model: string; timestamp: Json }
   | { kind: "user_message"; text: string; timestamp: Json }
   | { kind: "assistant_message"; text: string; timestamp: Json }
@@ -65,7 +80,15 @@ export function extractTextFromContent(content: Json): string {
 
 // Codex injects context wrapped in pseudo-XML tags as role=user messages;
 // these are not real prompts and must not start turns.
-const INJECTED_USER_PREFIXES = ["<environment_context>", "<user_instructions>", "<ENVIRONMENT_CONTEXT>", "<USER_INSTRUCTIONS>"];
+// Current Codex writes AGENTS.md as "# AGENTS.md instructions for <dir>"; the
+// <user_instructions> form is from older releases.
+const INJECTED_USER_PREFIXES = [
+  "<environment_context>",
+  "<user_instructions>",
+  "<ENVIRONMENT_CONTEXT>",
+  "<USER_INSTRUCTIONS>",
+  "# AGENTS.md instructions",
+];
 
 export function isInjectedUserText(text: string): boolean {
   const trimmed = text.trimStart();
@@ -245,6 +268,33 @@ export function decodeCodexRow(row: Row, triggersTurn = false): CodexEvent | nul
   }
 }
 
+const BASE_INSTRUCTIONS_KIND = "model.base_instructions";
+
+/** Decode the model-input context a row carries; null for rows without any. */
+function decodeContextMessage(row: Row): CodexEvent | null {
+  const lineType = getLineType(row);
+  const payload = getPayload(row);
+  const timestamp = row.timestamp;
+  if (lineType === "session_meta") {
+    const base = payload.base_instructions;
+    const text = typeof base === "object" && base !== null && typeof base.text === "string" ? base.text : "";
+    return text ? { kind: "context_message", message: { role: "developer", text, origin: "session_meta" }, timestamp } : null;
+  }
+  if (lineType !== "response_item" || payload.type !== "message") {
+    return null;
+  }
+  const text = extractTextFromContent(payload.content);
+  if (payload.role === "developer") {
+    const kinds = payload.internal_chat_message_metadata_passthrough?.content_item_kinds;
+    const isBase = Array.isArray(kinds) && kinds.length === 1 && kinds[0] === BASE_INSTRUCTIONS_KIND;
+    return { kind: "context_message", message: { role: "developer", text, origin: isBase ? "base_instructions" : "message" }, timestamp };
+  }
+  if (payload.role === "user" && isInjectedUserText(text)) {
+    return { kind: "context_message", message: { role: "user", text, origin: "message" }, timestamp };
+  }
+  return null;
+}
+
 export function decodeCodexRows(rows: Row[]): CodexEvent[] {
   const events: CodexEvent[] = [];
   let triggersTurn = false;
@@ -252,6 +302,12 @@ export function decodeCodexRows(rows: Row[]): CodexEvent[] {
     const event = decodeCodexRow(row, triggersTurn);
     if (event !== null) {
       events.push(event);
+    }
+    if (CAPTURE_INSTRUCTIONS && typeof row === "object" && row !== null) {
+      const context = decodeContextMessage(row);
+      if (context !== null) {
+        events.push(context);
+      }
     }
     triggersTurn =
       typeof row === "object" &&

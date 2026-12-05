@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, it } from "node:test";
 
-import { getLaminarConfig, lmnrConfigDir, readLoggedInUserId } from "../src/config.js";
+import { getLaminarConfig, lmnrConfigDir, logFile, readLoggedInUserId } from "../src/config.js";
 
 const ORIGINAL_ENV = { ...process.env };
 
@@ -51,6 +51,17 @@ describe("Laminar config", () => {
     fs.writeFileSync(path.join(lmnrConfigDir(), "credentials.json"), JSON.stringify({ userId: "user-123" }), "utf-8");
 
     assert.equal(getLaminarConfig()!.userId, "user-123");
+  });
+
+  it("parses CODEX_LMNR_METADATA and logs an invalid value instead of using it", () => {
+    process.env.LMNR_PROJECT_API_KEY = "key";
+    process.env.CODEX_LMNR_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "lmnr-config-state-"));
+    process.env.CODEX_LMNR_METADATA = '{"project":"qortex","env":"prod"}';
+    assert.deepEqual(getLaminarConfig()!.metadata, { project: "qortex", env: "prod" });
+
+    process.env.CODEX_LMNR_METADATA = '{"project":1}';
+    assert.deepEqual(getLaminarConfig()!.metadata, {});
+    assert.match(fs.readFileSync(logFile(), "utf-8"), /\[INFO\] Ignoring invalid CODEX_LMNR_METADATA/);
   });
 
   it("does not use CODEX_LMNR_USER_ID as a user-id alias", () => {

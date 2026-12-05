@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { info } from "./logger.js";
 
 // ----------------- Configuration -----------------
 /** Read a plain env var option. */
@@ -89,8 +90,14 @@ export function lockFile(): string {
   return path.join(stateDir(), "lmnr_state.lock");
 }
 
-// README documents `1`/`true` as the accepted values.
-export const DEBUG = ["1", "true"].includes(opt("CODEX_LMNR_DEBUG").trim().toLowerCase());
+// README documents `1`/`true` as the accepted values for boolean flags.
+function flag(name: string): boolean {
+  return ["1", "true"].includes(opt(name).trim().toLowerCase());
+}
+export const DEBUG = flag("CODEX_LMNR_DEBUG");
+// Also record base instructions, developer messages and injected context
+// (AGENTS.md / environment context) as LLM span input.
+export const CAPTURE_INSTRUCTIONS = flag("CODEX_LMNR_CAPTURE_INSTRUCTIONS");
 
 function parseMaxChars(): number {
   const raw = opt("CODEX_LMNR_MAX_CHARS") || "20000";
@@ -106,6 +113,37 @@ export interface LaminarConfig {
   apiKey: string;
   baseUrl: string;
   userId: string | null;
+  /** Extra trace metadata from CODEX_LMNR_METADATA. */
+  metadata: Record<string, string>;
+}
+
+/**
+ * CODEX_LMNR_METADATA: a JSON object of string values added to every trace's
+ * association metadata. Like other config problems an invalid value fails
+ * open (traces are still exported, without it), but it is always logged.
+ */
+function parseTraceMetadata(): Record<string, string> {
+  const raw = opt("CODEX_LMNR_METADATA").trim();
+  if (!raw) {
+    return {};
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (e) {
+    info(`Ignoring invalid CODEX_LMNR_METADATA (not JSON: ${e})`);
+    return {};
+  }
+  if (
+    typeof parsed !== "object" ||
+    parsed === null ||
+    Array.isArray(parsed) ||
+    !Object.values(parsed).every((v) => typeof v === "string")
+  ) {
+    info("Ignoring invalid CODEX_LMNR_METADATA (must be a JSON object with string values)");
+    return {};
+  }
+  return parsed as Record<string, string>;
 }
 
 export function getLaminarConfig(): LaminarConfig | null {
@@ -126,5 +164,5 @@ export function getLaminarConfig(): LaminarConfig | null {
   if (!apiKey) {
     return null;
   }
-  return { apiKey, baseUrl, userId };
+  return { apiKey, baseUrl, userId, metadata: parseTraceMetadata() };
 }

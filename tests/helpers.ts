@@ -32,6 +32,20 @@ export function userMessageLine(text: string, ts?: string): Row {
   return line("response_item", { type: "message", role: "user", content: [{ type: "input_text", text }] }, ts);
 }
 
+/** A developer message; `kinds` mirrors Codex's content_item_kinds metadata. */
+export function developerMessageLine(text: string, kinds?: string[], ts?: string): Row {
+  return line(
+    "response_item",
+    {
+      type: "message",
+      role: "developer",
+      content: [{ type: "input_text", text }],
+      ...(kinds ? { internal_chat_message_metadata_passthrough: { content_item_kinds: kinds } } : {}),
+    },
+    ts
+  );
+}
+
 /** A multi-agent v2 message as Codex writes it: a metadata row, then the agent_message. */
 export function agentMessageLines(author: string, recipient: string, text: string, triggerTurn: boolean): Row[] {
   return [

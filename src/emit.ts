@@ -1,4 +1,4 @@
-import { decodeCodexRows, type CodexEvent, type ToolCall } from "./codex-events.js";
+import { decodeCodexRows, type CodexEvent, type ContextMessage, type ToolCall } from "./codex-events.js";
 import type { LaminarConfig } from "./config.js";
 import { debug, info } from "./logger.js";
 import { parseTimestamp, readNewJsonl, truncateText } from "./rollout.js";
@@ -59,21 +59,27 @@ function toolOutputString(output: Json): string {
   return jsonDumps(output ?? null);
 }
 
-function buildGenerationInputMessages(stepIndex: number, userText: string, previousStep: Step | null): Row[] {
+function contextInputMessages(messages: ContextMessage[]): Row[] {
+  return messages.map((m) => ({ role: m.role, content: truncateText(m.text)[0] }));
+}
+
+function buildGenerationInputMessages(stepIndex: number, step: Step, turn: Turn, userText: string, previousStep: Step | null): Row[] {
+  const stepContext = contextInputMessages(step.contextMessages);
   if (stepIndex === 0 || previousStep === null) {
-    return [{ role: "user", content: userText }];
+    return [...contextInputMessages(turn.contextMessages), { role: "user", content: userText }, ...stepContext];
   }
   const withOutput = previousStep.toolCalls.filter((c) => c.output !== undefined);
   if (withOutput.length > 0) {
     // tool_call_id / name are the OpenAI-style wire field names (kept verbatim).
-    return withOutput.map((call) => ({
+    const toolMessages = withOutput.map((call) => ({
       role: "tool",
       content: truncateText(toolOutputString(call.output))[0],
       tool_call_id: call.callId,
       name: call.name,
     }));
+    return [...toolMessages, ...stepContext];
   }
-  return [{ role: "user", content: userText }];
+  return [{ role: "user", content: userText }, ...stepContext];
 }
 
 function buildGenerationOutputMessage(step: Step): Row {
@@ -101,17 +107,18 @@ function buildGenerationOutputMessage(step: Step): Row {
 function buildGenerationAttributes(
   stepIndex: number,
   step: Step,
+  turn: Turn,
   userText: string,
-  previousStep: Step | null,
-  model: string | null
+  previousStep: Step | null
 ): Record<string, Json> {
+  const model = turn.model;
   const attrs: Record<string, Json> = {
     "gen_ai.system": "openai",
     "gen_ai.request.model": model ?? "codex",
     "gen_ai.response.model": model ?? "codex",
   };
 
-  attrs["gen_ai.input.messages"] = jsonDumps(buildGenerationInputMessages(stepIndex, userText, previousStep));
+  attrs["gen_ai.input.messages"] = jsonDumps(buildGenerationInputMessages(stepIndex, step, turn, userText, previousStep));
   attrs["gen_ai.output.messages"] = jsonDumps([buildGenerationOutputMessage(step)]);
 
   if (step.usage !== null) {
@@ -187,7 +194,12 @@ function buildTraceRootAttributes(
   transcriptPath: string,
   turn: Turn
 ): Record<string, Json> {
-  const attrs: Record<string, Json> = {
+  const attrs: Record<string, Json> = {};
+  // Custom metadata first so the plugin's own keys below win on collision.
+  for (const [key, value] of Object.entries(config.metadata)) {
+    attrs[`${ASSOC_PREFIX}.metadata.${key}`] = value;
+  }
+  Object.assign(attrs, {
     // Subagents join their root agent's session so a multi-agent run reads as one.
     [`${ASSOC_PREFIX}.session_id`]:
       sessionState.meta.parentThreadId && sessionState.meta.sessionId ? sessionState.meta.sessionId : sessionId,
@@ -195,7 +207,7 @@ function buildTraceRootAttributes(
     [`${ASSOC_PREFIX}.metadata.os`]: process.platform,
     [`${ASSOC_PREFIX}.metadata.turn_number`]: String(turnNum),
     [`${ASSOC_PREFIX}.metadata.transcript`]: transcriptPath.split(/[/\\]/).pop() ?? "",
-  };
+  });
   if (config.userId) {
     attrs[`${ASSOC_PREFIX}.user_id`] = config.userId;
   }
@@ -258,7 +270,7 @@ export function emitTurn(
       parent: rootSpan,
       startTime: genStart,
       spanType: "LLM",
-      attributes: buildGenerationAttributes(stepIndex, step, userText, previousStep, turn.model),
+      attributes: buildGenerationAttributes(stepIndex, step, turn, userText, previousStep),
     });
     const genEnd = stepModelTs ?? genStart;
     genSpan.end(genEnd);
@@ -347,24 +359,21 @@ export function getNewTurnsFromRollout(
   }
   captureSessionMeta(events, sessionState);
 
-  const { turns, lastModel } = buildTurns(events, sessionState.lastModel);
+  const { turns, lastModel, pendingContext } = buildTurns(events, sessionState.lastModel);
   sessionState.lastModel = lastModel;
 
   // Hold back trailing turns that have not seen task_complete / turn_aborted
   // yet — the Stop hook can fire while output rows are still being appended.
-  // A held turn's decoded events are replayed on the next run.
+  // A held turn's decoded events are replayed on the next run, followed by
+  // context not yet attached to a model request.
+  let firstIncomplete = turns.length;
   if (!flushIncompleteTurns) {
-    let firstIncomplete = turns.length;
     while (firstIncomplete > 0 && !turns[firstIncomplete - 1]!.completed) {
       firstIncomplete -= 1;
     }
-    const held = turns.slice(firstIncomplete);
-    if (held.length > 0) {
-      sessionState.pendingTurnEvents = held.flatMap((t) => t.events);
-      return [turns.slice(0, firstIncomplete), sessionState];
-    }
   }
-  return [turns, sessionState];
+  sessionState.pendingTurnEvents = [...turns.slice(firstIncomplete).flatMap((t) => t.events), ...pendingContext];
+  return [turns.slice(0, firstIncomplete), sessionState];
 }
 
 export interface EmitNewTurnsOptions {
@@ -377,6 +386,11 @@ const DEFAULT_COMPLETION_RETRY_DELAYS_MS = [100, 250, 500, 1000, 2000];
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** A held turn always starts with its user message; held context alone is not a turn. */
+function hasPendingTurn(events: CodexEvent[]): boolean {
+  return events.some((event) => event.kind === "user_message");
 }
 
 function hasRenderablePendingTurn(events: CodexEvent[]): boolean {
@@ -413,7 +427,7 @@ export async function emitNewTurnsFromRollout(
     // the incomplete state; one-shot `codex exec` may not fire another hook.
     if (!flushIncompleteTurns) {
       for (const delayMs of completionRetryDelaysMs) {
-        if (turns.length > 0 || sessionState.pendingTurnEvents.length === 0) {
+        if (turns.length > 0 || !hasPendingTurn(sessionState.pendingTurnEvents)) {
           break;
         }
         await sleep(delayMs);

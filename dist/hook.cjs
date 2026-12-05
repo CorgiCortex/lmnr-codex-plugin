@@ -25002,9 +25002,55 @@ var os2 = __toESM(require("node:os"), 1);
 var path3 = __toESM(require("node:path"), 1);
 
 // src/config.ts
-var fs = __toESM(require("node:fs"), 1);
+var fs2 = __toESM(require("node:fs"), 1);
 var os = __toESM(require("node:os"), 1);
 var path = __toESM(require("node:path"), 1);
+
+// src/logger.ts
+var fs = __toESM(require("node:fs"), 1);
+var MAX_BYTES = 5e6;
+var BACKUP_COUNT = 3;
+function formatTimestamp(d) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+function rotateIfNeeded(file) {
+  try {
+    const size = fs.statSync(file).size;
+    if (size < MAX_BYTES) {
+      return;
+    }
+    for (let i = BACKUP_COUNT; i >= 1; i--) {
+      const src = i === 1 ? file : `${file}.${i - 1}`;
+      const dst = `${file}.${i}`;
+      if (fs.existsSync(src)) {
+        fs.renameSync(src, dst);
+      }
+    }
+  } catch {
+  }
+}
+function write(level, msg) {
+  try {
+    const file = logFile();
+    fs.mkdirSync(stateDir(), { recursive: true });
+    rotateIfNeeded(file);
+    fs.appendFileSync(file, `${formatTimestamp(/* @__PURE__ */ new Date())} [${level}] ${msg}
+`, "utf-8");
+  } catch {
+  }
+}
+function debug(msg) {
+  if (!DEBUG) {
+    return;
+  }
+  write("DEBUG", msg);
+}
+function info(msg) {
+  write("INFO", msg);
+}
+
+// src/config.ts
 function opt(name) {
   return process.env[name] || "";
 }
@@ -25020,7 +25066,7 @@ function lmnrConfigDir() {
 }
 function readLoggedInUserId() {
   try {
-    const creds = JSON.parse(fs.readFileSync(path.join(lmnrConfigDir(), "credentials.json"), "utf-8"));
+    const creds = JSON.parse(fs2.readFileSync(path.join(lmnrConfigDir(), "credentials.json"), "utf-8"));
     if (typeof creds !== "object" || creds === null) {
       return null;
     }
@@ -25035,7 +25081,7 @@ function readLoggedInUserId() {
 function readAgentPluginConfig() {
   try {
     const raw = JSON.parse(
-      fs.readFileSync(path.join(lmnrConfigDir(), "codex-plugin.json"), "utf-8")
+      fs2.readFileSync(path.join(lmnrConfigDir(), "codex-plugin.json"), "utf-8")
     );
     if (typeof raw !== "object" || raw === null) {
       return {};
@@ -25067,7 +25113,11 @@ function stateFile() {
 function lockFile() {
   return path.join(stateDir(), "lmnr_state.lock");
 }
-var DEBUG = ["1", "true"].includes(opt("CODEX_LMNR_DEBUG").trim().toLowerCase());
+function flag(name) {
+  return ["1", "true"].includes(opt(name).trim().toLowerCase());
+}
+var DEBUG = flag("CODEX_LMNR_DEBUG");
+var CAPTURE_INSTRUCTIONS = flag("CODEX_LMNR_CAPTURE_INSTRUCTIONS");
 function parseMaxChars() {
   const raw = opt("CODEX_LMNR_MAX_CHARS") || "20000";
   const n = Number.parseInt(raw, 10);
@@ -25075,6 +25125,24 @@ function parseMaxChars() {
 }
 var MAX_CHARS = parseMaxChars();
 var EXPORT_TIMEOUT_S = 5;
+function parseTraceMetadata() {
+  const raw = opt("CODEX_LMNR_METADATA").trim();
+  if (!raw) {
+    return {};
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (e) {
+    info(`Ignoring invalid CODEX_LMNR_METADATA (not JSON: ${e})`);
+    return {};
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed) || !Object.values(parsed).every((v) => typeof v === "string")) {
+    info("Ignoring invalid CODEX_LMNR_METADATA (must be a JSON object with string values)");
+    return {};
+  }
+  return parsed;
+}
 function getLaminarConfig() {
   const fileCfg = readAgentPluginConfig();
   const apiKey = opt("LMNR_PROJECT_API_KEY") || opt("CODEX_LMNR_PROJECT_API_KEY") || fileCfg.projectApiKey || "";
@@ -25083,7 +25151,7 @@ function getLaminarConfig() {
   if (!apiKey) {
     return null;
   }
-  return { apiKey, baseUrl, userId };
+  return { apiKey, baseUrl, userId, metadata: parseTraceMetadata() };
 }
 
 // src/codex-events.ts
@@ -25112,7 +25180,13 @@ function extractTextFromContent(content) {
   }
   return "";
 }
-var INJECTED_USER_PREFIXES = ["<environment_context>", "<user_instructions>", "<ENVIRONMENT_CONTEXT>", "<USER_INSTRUCTIONS>"];
+var INJECTED_USER_PREFIXES = [
+  "<environment_context>",
+  "<user_instructions>",
+  "<ENVIRONMENT_CONTEXT>",
+  "<USER_INSTRUCTIONS>",
+  "# AGENTS.md instructions"
+];
 function isInjectedUserText(text) {
   const trimmed = text.trimStart();
   return INJECTED_USER_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
@@ -25273,6 +25347,30 @@ function decodeCodexRow(row, triggersTurn = false) {
       return null;
   }
 }
+var BASE_INSTRUCTIONS_KIND = "model.base_instructions";
+function decodeContextMessage(row) {
+  const lineType = getLineType(row);
+  const payload = getPayload(row);
+  const timestamp = row.timestamp;
+  if (lineType === "session_meta") {
+    const base = payload.base_instructions;
+    const text2 = typeof base === "object" && base !== null && typeof base.text === "string" ? base.text : "";
+    return text2 ? { kind: "context_message", message: { role: "developer", text: text2, origin: "session_meta" }, timestamp } : null;
+  }
+  if (lineType !== "response_item" || payload.type !== "message") {
+    return null;
+  }
+  const text = extractTextFromContent(payload.content);
+  if (payload.role === "developer") {
+    const kinds = payload.internal_chat_message_metadata_passthrough?.content_item_kinds;
+    const isBase = Array.isArray(kinds) && kinds.length === 1 && kinds[0] === BASE_INSTRUCTIONS_KIND;
+    return { kind: "context_message", message: { role: "developer", text, origin: isBase ? "base_instructions" : "message" }, timestamp };
+  }
+  if (payload.role === "user" && isInjectedUserText(text)) {
+    return { kind: "context_message", message: { role: "user", text, origin: "message" }, timestamp };
+  }
+  return null;
+}
 function decodeCodexRows(rows) {
   const events = [];
   let triggersTurn = false;
@@ -25281,53 +25379,15 @@ function decodeCodexRows(rows) {
     if (event !== null) {
       events.push(event);
     }
+    if (CAPTURE_INSTRUCTIONS && typeof row === "object" && row !== null) {
+      const context2 = decodeContextMessage(row);
+      if (context2 !== null) {
+        events.push(context2);
+      }
+    }
     triggersTurn = typeof row === "object" && row !== null && getLineType(row) === "inter_agent_communication_metadata" && getPayload(row).trigger_turn === true;
   }
   return events;
-}
-
-// src/logger.ts
-var fs2 = __toESM(require("node:fs"), 1);
-var MAX_BYTES = 5e6;
-var BACKUP_COUNT = 3;
-function formatTimestamp(d) {
-  const pad = (n) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-}
-function rotateIfNeeded(file) {
-  try {
-    const size = fs2.statSync(file).size;
-    if (size < MAX_BYTES) {
-      return;
-    }
-    for (let i = BACKUP_COUNT; i >= 1; i--) {
-      const src = i === 1 ? file : `${file}.${i - 1}`;
-      const dst = `${file}.${i}`;
-      if (fs2.existsSync(src)) {
-        fs2.renameSync(src, dst);
-      }
-    }
-  } catch {
-  }
-}
-function write(level, msg) {
-  try {
-    const file = logFile();
-    fs2.mkdirSync(stateDir(), { recursive: true });
-    rotateIfNeeded(file);
-    fs2.appendFileSync(file, `${formatTimestamp(/* @__PURE__ */ new Date())} [${level}] ${msg}
-`, "utf-8");
-  } catch {
-  }
-}
-function debug(msg) {
-  if (!DEBUG) {
-    return;
-  }
-  write("DEBUG", msg);
-}
-function info(msg) {
-  write("INFO", msg);
 }
 
 // src/rollout.ts
@@ -25858,12 +25918,21 @@ var TurnAssemblyState = class {
   currentStep = null;
   stepClosed = false;
   model;
+  // Context not yet attached to a turn or step. Each context event is recorded
+  // in exactly one turn's events (for replay of held turns) once attached.
+  pendingContext = [];
   constructor(initialModel) {
     this.model = initialModel;
   }
 };
-function newTurn(userText, timestamp, event) {
+function takePendingContext(state) {
+  const pending = state.pendingContext;
+  state.pendingContext = [];
+  return pending;
+}
+function newTurn(userText, timestamp, event, context2) {
   return {
+    contextMessages: context2.map((e) => e.message),
     userText,
     userTimestamp: timestamp,
     model: null,
@@ -25872,7 +25941,7 @@ function newTurn(userText, timestamp, event) {
     endTimestamp: null,
     completed: false,
     aborted: false,
-    events: [event]
+    events: [...context2, event]
   };
 }
 function openStep(state, timestamp) {
@@ -25880,7 +25949,10 @@ function openStep(state, timestamp) {
     return null;
   }
   if (state.currentStep === null || state.stepClosed) {
+    const context2 = takePendingContext(state);
+    state.currentTurn.events.push(...context2);
     state.currentStep = {
+      contextMessages: context2.map((e) => e.message),
       reasoningText: "",
       assistantText: "",
       toolCalls: [],
@@ -25894,12 +25966,18 @@ function openStep(state, timestamp) {
   state.currentStep.lastModelTimestamp = timestamp;
   return state.currentStep;
 }
-function closeTurn(state, turns) {
+function closeTurn(state, turns, final = false) {
   const turn = state.currentTurn;
   if (turn === null) {
     return;
   }
   turn.model = state.model;
+  if (turn.steps.length === 0 && turn.contextMessages.length > 0 && (turn.completed || !final)) {
+    const context2 = turn.events.filter((e) => e.kind === "context_message");
+    turn.events = turn.events.filter((e) => e.kind !== "context_message");
+    turn.contextMessages = [];
+    state.pendingContext = [...context2, ...state.pendingContext];
+  }
   if (!turn.lastAssistantText) {
     const lastStepWithText = [...turn.steps].reverse().find((s) => s.assistantText);
     turn.lastAssistantText = lastStepWithText ? lastStepWithText.assistantText : "";
@@ -25943,9 +26021,16 @@ function handleEvent(event, state, turns) {
         state.currentTurn.model = event.model;
       }
       return;
+    case "context_message":
+      if (event.message.origin === "base_instructions") {
+        state.pendingContext = state.pendingContext.filter((e) => e.message.origin !== "session_meta");
+      }
+      state.pendingContext.push(event);
+      state.stepClosed = true;
+      return;
     case "user_message":
       closeTurn(state, turns);
-      state.currentTurn = newTurn(event.text, event.timestamp, event);
+      state.currentTurn = newTurn(event.text, event.timestamp, event, takePendingContext(state));
       return;
     case "assistant_message": {
       const step = openStep(state, event.timestamp);
@@ -26018,8 +26103,8 @@ function buildTurns(events, initialModel = null) {
   for (const event of events) {
     handleEvent(event, state, turns);
   }
-  closeTurn(state, turns);
-  return { turns, lastModel: state.model };
+  closeTurn(state, turns, true);
+  return { turns, lastModel: state.model, pendingContext: state.pendingContext };
 }
 
 // src/emit.ts
@@ -26054,20 +26139,25 @@ function toolOutputString(output) {
   }
   return jsonDumps(output ?? null);
 }
-function buildGenerationInputMessages(stepIndex, userText, previousStep) {
+function contextInputMessages(messages) {
+  return messages.map((m) => ({ role: m.role, content: truncateText(m.text)[0] }));
+}
+function buildGenerationInputMessages(stepIndex, step, turn, userText, previousStep) {
+  const stepContext = contextInputMessages(step.contextMessages);
   if (stepIndex === 0 || previousStep === null) {
-    return [{ role: "user", content: userText }];
+    return [...contextInputMessages(turn.contextMessages), { role: "user", content: userText }, ...stepContext];
   }
   const withOutput = previousStep.toolCalls.filter((c) => c.output !== void 0);
   if (withOutput.length > 0) {
-    return withOutput.map((call) => ({
+    const toolMessages = withOutput.map((call) => ({
       role: "tool",
       content: truncateText(toolOutputString(call.output))[0],
       tool_call_id: call.callId,
       name: call.name
     }));
+    return [...toolMessages, ...stepContext];
   }
-  return [{ role: "user", content: userText }];
+  return [{ role: "user", content: userText }, ...stepContext];
 }
 function buildGenerationOutputMessage(step) {
   const parts = [];
@@ -26087,13 +26177,14 @@ function buildGenerationOutputMessage(step) {
   }
   return { role: "assistant", parts };
 }
-function buildGenerationAttributes(stepIndex, step, userText, previousStep, model) {
+function buildGenerationAttributes(stepIndex, step, turn, userText, previousStep) {
+  const model = turn.model;
   const attrs = {
     "gen_ai.system": "openai",
     "gen_ai.request.model": model ?? "codex",
     "gen_ai.response.model": model ?? "codex"
   };
-  attrs["gen_ai.input.messages"] = jsonDumps(buildGenerationInputMessages(stepIndex, userText, previousStep));
+  attrs["gen_ai.input.messages"] = jsonDumps(buildGenerationInputMessages(stepIndex, step, turn, userText, previousStep));
   attrs["gen_ai.output.messages"] = jsonDumps([buildGenerationOutputMessage(step)]);
   if (step.usage !== null) {
     let total = 0;
@@ -26149,14 +26240,18 @@ function emitToolSpan(emitter, parentSpan, call, fallbackStart) {
   return endTs;
 }
 function buildTraceRootAttributes(config, sessionId, turnNum, sessionState, transcriptPath, turn) {
-  const attrs = {
+  const attrs = {};
+  for (const [key, value] of Object.entries(config.metadata)) {
+    attrs[`${ASSOC_PREFIX}.metadata.${key}`] = value;
+  }
+  Object.assign(attrs, {
     // Subagents join their root agent's session so a multi-agent run reads as one.
     [`${ASSOC_PREFIX}.session_id`]: sessionState.meta.parentThreadId && sessionState.meta.sessionId ? sessionState.meta.sessionId : sessionId,
     [`${ASSOC_PREFIX}.metadata.source`]: "codex",
     [`${ASSOC_PREFIX}.metadata.os`]: process.platform,
     [`${ASSOC_PREFIX}.metadata.turn_number`]: String(turnNum),
     [`${ASSOC_PREFIX}.metadata.transcript`]: transcriptPath.split(/[/\\]/).pop() ?? ""
-  };
+  });
   if (config.userId) {
     attrs[`${ASSOC_PREFIX}.user_id`] = config.userId;
   }
@@ -26206,7 +26301,7 @@ function emitTurn(emitter, config, sessionId, turnNum, turn, transcriptPath, ses
       parent: rootSpan,
       startTime: genStart,
       spanType: "LLM",
-      attributes: buildGenerationAttributes(stepIndex, step, userText, previousStep, turn.model)
+      attributes: buildGenerationAttributes(stepIndex, step, turn, userText, previousStep)
     });
     const genEnd = stepModelTs ?? genStart;
     genSpan.end(genEnd);
@@ -26265,24 +26360,23 @@ function getNewTurnsFromRollout(transcriptPath, sessionState, flushIncompleteTur
     sessionState.pendingTurnEvents = [];
   }
   captureSessionMeta(events, sessionState);
-  const { turns, lastModel } = buildTurns(events, sessionState.lastModel);
+  const { turns, lastModel, pendingContext } = buildTurns(events, sessionState.lastModel);
   sessionState.lastModel = lastModel;
+  let firstIncomplete = turns.length;
   if (!flushIncompleteTurns) {
-    let firstIncomplete = turns.length;
     while (firstIncomplete > 0 && !turns[firstIncomplete - 1].completed) {
       firstIncomplete -= 1;
     }
-    const held = turns.slice(firstIncomplete);
-    if (held.length > 0) {
-      sessionState.pendingTurnEvents = held.flatMap((t) => t.events);
-      return [turns.slice(0, firstIncomplete), sessionState];
-    }
   }
-  return [turns, sessionState];
+  sessionState.pendingTurnEvents = [...turns.slice(firstIncomplete).flatMap((t) => t.events), ...pendingContext];
+  return [turns.slice(0, firstIncomplete), sessionState];
 }
 var DEFAULT_COMPLETION_RETRY_DELAYS_MS = [100, 250, 500, 1e3, 2e3];
 function sleep(ms) {
   return new Promise((resolve2) => setTimeout(resolve2, ms));
+}
+function hasPendingTurn(events) {
+  return events.some((event) => event.kind === "user_message");
 }
 function hasRenderablePendingTurn(events) {
   return events.some(
@@ -26301,7 +26395,7 @@ async function emitNewTurnsFromRollout(emitter, config, sessionId, transcriptPat
     [turns, sessionState] = getNewTurnsFromRollout(transcriptPath, sessionState, flushIncompleteTurns);
     if (!flushIncompleteTurns) {
       for (const delayMs of completionRetryDelaysMs) {
-        if (turns.length > 0 || sessionState.pendingTurnEvents.length === 0) {
+        if (turns.length > 0 || !hasPendingTurn(sessionState.pendingTurnEvents)) {
           break;
         }
         await sleep(delayMs);

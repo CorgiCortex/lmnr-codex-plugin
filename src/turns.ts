@@ -1,4 +1,4 @@
-import type { CodexEvent, ToolCall } from "./codex-events.js";
+import type { CodexEvent, ContextMessage, ToolCall } from "./codex-events.js";
 import type { Json } from "./types.js";
 
 export type { ToolCall } from "./codex-events.js";
@@ -9,6 +9,8 @@ export type { ToolCall } from "./codex-events.js";
  * assistant message, tool calls) produced between tool executions.
  */
 export interface Step {
+  /** Context messages that preceded this model request (after its other input). */
+  contextMessages: ContextMessage[];
   reasoningText: string;
   assistantText: string;
   toolCalls: ToolCall[];
@@ -18,6 +20,8 @@ export interface Step {
 }
 
 export interface Turn {
+  /** Context messages that preceded the user message. */
+  contextMessages: ContextMessage[];
   userText: string;
   userTimestamp: Json;
   model: string | null;
@@ -30,19 +34,31 @@ export interface Turn {
 }
 
 // ----------------- Assembly -----------------
+type ContextEvent = Extract<CodexEvent, { kind: "context_message" }>;
+
 class TurnAssemblyState {
   currentTurn: Turn | null = null;
   currentStep: Step | null = null;
   stepClosed = false;
   model: string | null;
+  // Context not yet attached to a turn or step. Each context event is recorded
+  // in exactly one turn's events (for replay of held turns) once attached.
+  pendingContext: ContextEvent[] = [];
 
   constructor(initialModel: string | null) {
     this.model = initialModel;
   }
 }
 
-function newTurn(userText: string, timestamp: Json, event: CodexEvent): Turn {
+function takePendingContext(state: TurnAssemblyState): ContextEvent[] {
+  const pending = state.pendingContext;
+  state.pendingContext = [];
+  return pending;
+}
+
+function newTurn(userText: string, timestamp: Json, event: CodexEvent, context: ContextEvent[]): Turn {
   return {
+    contextMessages: context.map((e) => e.message),
     userText,
     userTimestamp: timestamp,
     model: null,
@@ -51,7 +67,7 @@ function newTurn(userText: string, timestamp: Json, event: CodexEvent): Turn {
     endTimestamp: null,
     completed: false,
     aborted: false,
-    events: [event],
+    events: [...context, event],
   };
 }
 
@@ -61,7 +77,10 @@ function openStep(state: TurnAssemblyState, timestamp: Json): Step | null {
     return null;
   }
   if (state.currentStep === null || state.stepClosed) {
+    const context = takePendingContext(state);
+    state.currentTurn.events.push(...context);
     state.currentStep = {
+      contextMessages: context.map((e) => e.message),
       reasoningText: "",
       assistantText: "",
       toolCalls: [],
@@ -76,12 +95,24 @@ function openStep(state: TurnAssemblyState, timestamp: Json): Step | null {
   return state.currentStep;
 }
 
-function closeTurn(state: TurnAssemblyState, turns: Turn[]): void {
+/**
+ * Close the current turn. `final` marks the end of the batch, where an
+ * incomplete turn may be held and replayed with its own events.
+ */
+function closeTurn(state: TurnAssemblyState, turns: Turn[], final = false): void {
   const turn = state.currentTurn;
   if (turn === null) {
     return;
   }
   turn.model = state.model;
+  if (turn.steps.length === 0 && turn.contextMessages.length > 0 && (turn.completed || !final)) {
+    // No model request carried this context (e.g. aborted before any output)
+    // and none will; the next request still sees it, so hand it on.
+    const context = turn.events.filter((e): e is ContextEvent => e.kind === "context_message");
+    turn.events = turn.events.filter((e) => e.kind !== "context_message");
+    turn.contextMessages = [];
+    state.pendingContext = [...context, ...state.pendingContext];
+  }
   if (!turn.lastAssistantText) {
     const lastStepWithText = [...turn.steps].reverse().find((s) => s.assistantText);
     turn.lastAssistantText = lastStepWithText ? lastStepWithText.assistantText : "";
@@ -130,9 +161,17 @@ function handleEvent(event: CodexEvent, state: TurnAssemblyState, turns: Turn[])
         state.currentTurn.model = event.model;
       }
       return;
+    case "context_message":
+      if (event.message.origin === "base_instructions") {
+        state.pendingContext = state.pendingContext.filter((e) => e.message.origin !== "session_meta");
+      }
+      state.pendingContext.push(event);
+      // New model input: any further output belongs to the next request.
+      state.stepClosed = true;
+      return;
     case "user_message":
       closeTurn(state, turns);
-      state.currentTurn = newTurn(event.text, event.timestamp, event);
+      state.currentTurn = newTurn(event.text, event.timestamp, event, takePendingContext(state));
       return;
     case "assistant_message": {
       const step = openStep(state, event.timestamp);
@@ -201,6 +240,8 @@ function handleEvent(event: CodexEvent, state: TurnAssemblyState, turns: Turn[])
 export interface BuildTurnsResult {
   turns: Turn[];
   lastModel: string | null;
+  /** Trailing context not yet attached to any model request; replay it next run. */
+  pendingContext: CodexEvent[];
 }
 
 /**
@@ -217,6 +258,6 @@ export function buildTurns(events: CodexEvent[], initialModel: string | null = n
     handleEvent(event, state, turns);
   }
 
-  closeTurn(state, turns);
-  return { turns, lastModel: state.model };
+  closeTurn(state, turns, true);
+  return { turns, lastModel: state.model, pendingContext: state.pendingContext };
 }

@@ -31,7 +31,7 @@ import {
 } from "./helpers.js";
 
 function makeEmitter(userId: string | null = null): TraceEmitter {
-  const config: LaminarConfig = { apiKey: "k", baseUrl: "http://localhost:1", userId };
+  const config: LaminarConfig = { apiKey: "k", baseUrl: "http://localhost:1", userId, metadata: {} };
   return new TraceEmitter(config);
 }
 
@@ -59,6 +59,21 @@ describe("emitTurn span structure", () => {
     assert.equal(attrs(root)["lmnr.association.properties.metadata.thread_id"], SESSION_ID);
     assert.equal(attrs(root)["lmnr.association.properties.metadata.parent_thread_id"], "parent-thread");
     assert.equal(attrs(root)["lmnr.association.properties.metadata.agent_path"], "/root/worker");
+  });
+
+  it("writes CODEX_LMNR_METADATA into main and subagent trace metadata", () => {
+    const config: LaminarConfig = { apiKey: "k", baseUrl: "http://localhost:1", userId: null, metadata: { project: "qortex" } };
+    const emitter = new TraceEmitter(config);
+    const subagent = new SessionState({ meta: { threadId: SESSION_ID, sessionId: "root-session", parentThreadId: "parent-thread", agentPath: "/root/worker" } });
+    for (const [turnNum, state] of [[1, new SessionState()], [2, subagent]] as const) {
+      const { turns } = buildTurns(decodeCodexRows([userMessageLine("task"), assistantMessageLine("ok"), taskCompleteLine()]));
+      emitTurn(emitter, config, SESSION_ID, turnNum, turns[0]!, "/tmp/rollout-x.jsonl", state);
+    }
+    const spans = spansByName(emitter.spans);
+    for (const name of ["Codex - Turn 1 (5973b6c0)", "Codex - Turn 2 (/root/worker)"]) {
+      assert.equal(attrs(spans[name]!)["lmnr.association.properties.metadata.project"], "qortex");
+      assert.equal(attrs(spans[name]!)["lmnr.association.properties.metadata.source"], "codex");
+    }
   });
 
   it("root + LLM + tool spans with Laminar attributes", () => {
@@ -237,7 +252,7 @@ describe("emitNewTurnsFromRollout state handling", () => {
     return file;
   };
 
-  const config: LaminarConfig = { apiKey: "k", baseUrl: "http://localhost:1", userId: null };
+  const config: LaminarConfig = { apiKey: "k", baseUrl: "http://localhost:1", userId: null, metadata: {} };
 
   it("advances state after successful export and retries on failure", async () => {
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "lmnr-codex-state-"));
