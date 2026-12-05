@@ -25622,11 +25622,48 @@ function getSessionStateKey(sessionId, transcriptPath) {
 function sessionFile(key) {
   return path3.join(sessionsDir(), `${key}.json`);
 }
-function loadSessionState(key) {
+function countLines(file, end) {
+  const fd = fs4.openSync(file, "r");
+  try {
+    const buf = Buffer.alloc(16 * 1024 * 1024);
+    let lines = 0;
+    for (let pos = 0; pos < end; ) {
+      const n = fs4.readSync(fd, buf, 0, Math.min(buf.length, end - pos), pos);
+      if (n === 0) {
+        break;
+      }
+      for (let i = buf.indexOf(10); i !== -1 && i < n; i = buf.indexOf(10, i + 1)) {
+        lines += 1;
+      }
+      pos += n;
+    }
+    return lines;
+  } finally {
+    fs4.closeSync(fd);
+  }
+}
+function legacySessionEntry(key, transcriptPath) {
+  let entry;
+  try {
+    entry = JSON.parse(fs4.readFileSync(path3.join(stateDir(), "lmnr_state.json"), "utf-8"))[key];
+  } catch {
+    return null;
+  }
+  if (typeof entry !== "object" || entry === null) {
+    return null;
+  }
+  const s = entry;
+  info(`Migrating session state ${key} from lmnr_state.json (offset ${s.offset})`);
+  return { ...s, lineCount: countLines(transcriptPath, Number(s.offset ?? 0)) };
+}
+function loadSessionState(key, transcriptPath) {
   let s;
   try {
     s = JSON.parse(fs4.readFileSync(sessionFile(key), "utf-8"));
   } catch {
+    s = legacySessionEntry(key, transcriptPath);
+  }
+  if (s === null) {
     return new SessionState();
   }
   return new SessionState({
@@ -26543,7 +26580,7 @@ function hasRenderablePendingTurn(events) {
   );
 }
 async function waitForTurnCompletion(transcriptPath, key, delaysMs) {
-  let [turns, state] = getNewTurnsFromRollout(transcriptPath, loadSessionState(key));
+  let [turns, state] = getNewTurnsFromRollout(transcriptPath, loadSessionState(key, transcriptPath));
   for (const delayMs of delaysMs) {
     if (turns.length > 0 || !hasPendingTurn(state.pendingTurnEvents)) {
       return;
@@ -26552,19 +26589,20 @@ async function waitForTurnCompletion(transcriptPath, key, delaysMs) {
     [turns, state] = getNewTurnsFromRollout(transcriptPath, state);
   }
 }
-function keptTurnEvents(turns, firstTurnNum) {
+function keptTurnEvents(turns, sessionState) {
   const kept = [];
   let bytes = 0;
-  for (const [i, turn] of turns.entries()) {
-    const events = replayEvents(turn);
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const events = replayEvents(turns[i]);
     bytes += Buffer.byteLength(JSON.stringify(events), "utf-8");
     if (bytes > PENDING_TURNS_LIMIT_BYTES) {
-      info(`Pending turns exceed ${PENDING_TURNS_LIMIT_BYTES} bytes; dropping turns ${firstTurnNum + i}..${firstTurnNum + turns.length - 1}`);
+      info(`Pending turns exceed ${PENDING_TURNS_LIMIT_BYTES} bytes; dropping the oldest ${i + 1} of ${turns.length} kept turn(s)`);
+      sessionState.turnCount += i + 1;
       break;
     }
-    kept.push(...events);
+    kept.unshift(events);
   }
-  return kept;
+  return kept.flat();
 }
 async function emitNewTurnsFromRollout(emitter, config, sessionId, transcriptPath, opts = {}) {
   const flushIncompleteTurns = opts.flushIncompleteTurns ?? false;
@@ -26579,7 +26617,7 @@ async function emitNewTurnsFromRollout(emitter, config, sessionId, transcriptPat
   return await exportLocked(false);
   function exportLocked(mayWait) {
     return withSessionLock(key, async () => {
-      let sessionState = loadSessionState(key);
+      let sessionState = loadSessionState(key, transcriptPath);
       let turns;
       [turns, sessionState] = getNewTurnsFromRollout(transcriptPath, sessionState, flushIncompleteTurns);
       if (mayWait && !flushIncompleteTurns && turns.length === 0 && hasPendingTurn(sessionState.pendingTurnEvents)) {
@@ -26594,7 +26632,7 @@ async function emitNewTurnsFromRollout(emitter, config, sessionId, transcriptPat
         const turnNum = sessionState.turnCount + 1;
         if (Date.now() >= deadline) {
           info(`Hook run budget spent; ${turns.length - i} turn(s) kept for the next hook run`);
-          sessionState.pendingTurnEvents = [...keptTurnEvents(turns.slice(i), turnNum), ...sessionState.pendingTurnEvents];
+          sessionState.pendingTurnEvents = [...keptTurnEvents(turns.slice(i), sessionState), ...sessionState.pendingTurnEvents];
           break;
         }
         try {
@@ -26606,7 +26644,7 @@ async function emitNewTurnsFromRollout(emitter, config, sessionId, transcriptPat
         }
         if (!await exportFn(config, emitter.takeSpans(), deadline)) {
           info(`OTLP export failed for turn ${turnNum}; ${turns.length - i} turn(s) kept for the next hook run`);
-          sessionState.pendingTurnEvents = [...keptTurnEvents(turns.slice(i), turnNum), ...sessionState.pendingTurnEvents];
+          sessionState.pendingTurnEvents = [...keptTurnEvents(turns.slice(i), sessionState), ...sessionState.pendingTurnEvents];
           break;
         }
         sessionState.turnCount += 1;

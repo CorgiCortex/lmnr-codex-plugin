@@ -2,7 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import lockfile from "proper-lockfile";
-import { sessionsDir } from "./config.js";
+import { sessionsDir, stateDir } from "./config.js";
 import type { CodexEvent, SessionMetaInfo } from "./codex-events.js";
 import { info } from "./logger.js";
 
@@ -42,15 +42,61 @@ function sessionFile(key: string): string {
   return path.join(sessionsDir(), `${key}.json`);
 }
 
+/** Newline bytes in the first `end` bytes of a file. */
+function countLines(file: string, end: number): number {
+  const fd = fs.openSync(file, "r");
+  try {
+    const buf = Buffer.alloc(16 * 1024 * 1024);
+    let lines = 0;
+    for (let pos = 0; pos < end; ) {
+      const n = fs.readSync(fd, buf, 0, Math.min(buf.length, end - pos), pos);
+      if (n === 0) {
+        break;
+      }
+      for (let i = buf.indexOf(0x0a); i !== -1 && i < n; i = buf.indexOf(0x0a, i + 1)) {
+        lines += 1;
+      }
+      pos += n;
+    }
+    return lines;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * One-time state migration: before per-session files, all sessions shared
+ * `<state dir>/lmnr_state.json` under the same key. A session that was running
+ * at upgrade continues from its old offset instead of re-exporting everything.
+ * (Subagents were never read before, so they correctly start from zero.)
+ */
+function legacySessionEntry(key: string, transcriptPath: string): Record<string, any> | null {
+  let entry: unknown;
+  try {
+    entry = JSON.parse(fs.readFileSync(path.join(stateDir(), "lmnr_state.json"), "utf-8"))[key];
+  } catch {
+    return null;
+  }
+  if (typeof entry !== "object" || entry === null) {
+    return null;
+  }
+  const s = entry as Record<string, any>;
+  info(`Migrating session state ${key} from lmnr_state.json (offset ${s.offset})`);
+  return { ...s, lineCount: countLines(transcriptPath, Number(s.offset ?? 0)) };
+}
+
 /**
  * Each session (each subagent included) has its own state file and lock, so
  * concurrent hooks of different threads never wait on each other.
  */
-export function loadSessionState(key: string): SessionState {
-  let s: Record<string, any>;
+export function loadSessionState(key: string, transcriptPath: string): SessionState {
+  let s: Record<string, any> | null;
   try {
     s = JSON.parse(fs.readFileSync(sessionFile(key), "utf-8"));
   } catch {
+    s = legacySessionEntry(key, transcriptPath);
+  }
+  if (s === null) {
     return new SessionState();
   }
   return new SessionState({

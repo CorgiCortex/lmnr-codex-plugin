@@ -392,7 +392,7 @@ function hasRenderablePendingTurn(events: CodexEvent[]): boolean {
  * poll the rollout on a throwaway copy of the state (no lock held, nothing saved).
  */
 async function waitForTurnCompletion(transcriptPath: string, key: string, delaysMs: number[]): Promise<void> {
-  let [turns, state] = getNewTurnsFromRollout(transcriptPath, loadSessionState(key));
+  let [turns, state] = getNewTurnsFromRollout(transcriptPath, loadSessionState(key, transcriptPath));
   for (const delayMs of delaysMs) {
     if (turns.length > 0 || !hasPendingTurn(state.pendingTurnEvents)) {
       return;
@@ -402,20 +402,25 @@ async function waitForTurnCompletion(transcriptPath: string, key: string, delays
   }
 }
 
-/** Replay events of turns kept for the next run, up to PENDING_TURNS_LIMIT_BYTES. */
-function keptTurnEvents(turns: Turn[], firstTurnNum: number): CodexEvent[] {
-  const kept: CodexEvent[] = [];
+/**
+ * Replay events of turns kept for the next run, up to PENDING_TURNS_LIMIT_BYTES.
+ * Over the limit the OLDEST turns are dropped, so the most recent work (the
+ * turn this Stop just finished) survives.
+ */
+function keptTurnEvents(turns: Turn[], sessionState: SessionState): CodexEvent[] {
+  const kept: CodexEvent[][] = [];
   let bytes = 0;
-  for (const [i, turn] of turns.entries()) {
-    const events = replayEvents(turn);
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const events = replayEvents(turns[i]!);
     bytes += Buffer.byteLength(JSON.stringify(events), "utf-8");
     if (bytes > PENDING_TURNS_LIMIT_BYTES) {
-      info(`Pending turns exceed ${PENDING_TURNS_LIMIT_BYTES} bytes; dropping turns ${firstTurnNum + i}..${firstTurnNum + turns.length - 1}`);
+      info(`Pending turns exceed ${PENDING_TURNS_LIMIT_BYTES} bytes; dropping the oldest ${i + 1} of ${turns.length} kept turn(s)`);
+      sessionState.turnCount += i + 1;
       break;
     }
-    kept.push(...events);
+    kept.unshift(events);
   }
-  return kept;
+  return kept.flat();
 }
 
 export async function emitNewTurnsFromRollout(
@@ -442,7 +447,7 @@ export async function emitNewTurnsFromRollout(
   /** Null (nothing saved) when `mayWait` and the only new turn is still incomplete. */
   function exportLocked(mayWait: boolean): Promise<number | null> {
     return withSessionLock(key, async () => {
-      let sessionState = loadSessionState(key);
+      let sessionState = loadSessionState(key, transcriptPath);
       let turns: Turn[];
       [turns, sessionState] = getNewTurnsFromRollout(transcriptPath, sessionState, flushIncompleteTurns);
       if (mayWait && !flushIncompleteTurns && turns.length === 0 && hasPendingTurn(sessionState.pendingTurnEvents)) {
@@ -467,7 +472,7 @@ export async function emitNewTurnsFromRollout(
         const turnNum = sessionState.turnCount + 1;
         if (Date.now() >= deadline) {
           info(`Hook run budget spent; ${turns.length - i} turn(s) kept for the next hook run`);
-          sessionState.pendingTurnEvents = [...keptTurnEvents(turns.slice(i), turnNum), ...sessionState.pendingTurnEvents];
+          sessionState.pendingTurnEvents = [...keptTurnEvents(turns.slice(i), sessionState), ...sessionState.pendingTurnEvents];
           break;
         }
         try {
@@ -481,7 +486,7 @@ export async function emitNewTurnsFromRollout(
         }
         if (!(await exportFn(config, emitter.takeSpans(), deadline))) {
           info(`OTLP export failed for turn ${turnNum}; ${turns.length - i} turn(s) kept for the next hook run`);
-          sessionState.pendingTurnEvents = [...keptTurnEvents(turns.slice(i), turnNum), ...sessionState.pendingTurnEvents];
+          sessionState.pendingTurnEvents = [...keptTurnEvents(turns.slice(i), sessionState), ...sessionState.pendingTurnEvents];
           break;
         }
         sessionState.turnCount += 1;

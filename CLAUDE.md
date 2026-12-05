@@ -12,7 +12,7 @@ Laminar observability hook for the OpenAI Codex CLI. Parses Codex rollout JSONL 
 - `src/emit.ts` — turn → span-tree construction (root DEFAULT span + LLM spans per step + TOOL spans per call), Laminar association attributes, session-state orchestration under the state lock.
 - `src/data-refs.ts` — replaces base64 data URLs in parsed rollout rows with `image_ref` / `data_ref` references (sha256, mime, bytes, `<rollout>#L<line>`): an object when the whole value is a data URL, a quote-free `[image_ref …]` marker inside longer text (which may be JSON).
 - `src/tracer.ts` — OTel BasicTracerProvider with a collecting processor, per-span attribute byte cap, OTLP/HTTP JSON export (root-first ≤1 MiB batches, per-batch timeout, bounded retries) with Bearer auth.
-- `src/state.ts` — per-session state (`offset`, `buffer`, `lineCount`, `turnCount`, `pendingTurnEvents`, `lastModel`, `meta`) in `<state dir>/sessions/<key>.json`, one proper-lockfile lock per session, atomic writes, 30-day pruning.
+- `src/state.ts` — per-session state (`offset`, `buffer`, `lineCount`, `turnCount`, `pendingTurnEvents`, `lastModel`, `meta`) in `<state dir>/sessions/<key>.json`, one proper-lockfile lock per session, atomic writes, 30-day pruning; a missing session file is seeded once from the same key in the pre-upgrade shared `lmnr_state.json`.
 - `src/logger.ts` — file logger with 5 MB rotation.
 - `src/types.ts`, `src/util.ts` — shared types and helpers.
 - `tests/` — `node:test` suites run via tsx (`npm test`).

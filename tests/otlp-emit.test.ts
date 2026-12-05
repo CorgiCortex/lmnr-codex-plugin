@@ -325,7 +325,7 @@ describe("emitNewTurnsFromRollout state handling", () => {
       let emitter = new TraceEmitter(config);
       let n = await emitNewTurnsFromRollout(emitter, config, SESSION_ID, file, { exportFn: async () => false });
       assert.equal(n, 0);
-      let sessionState = loadSessionState(getSessionStateKey(SESSION_ID, file));
+      let sessionState = loadSessionState(getSessionStateKey(SESSION_ID, file), file);
       assert.equal(sessionState.turnCount, 0);
       assert.ok(sessionState.pendingTurnEvents.length > 0);
 
@@ -333,7 +333,7 @@ describe("emitNewTurnsFromRollout state handling", () => {
       emitter = new TraceEmitter(config);
       n = await emitNewTurnsFromRollout(emitter, config, SESSION_ID, file, { exportFn: async () => true });
       assert.equal(n, 1);
-      sessionState = loadSessionState(getSessionStateKey(SESSION_ID, file));
+      sessionState = loadSessionState(getSessionStateKey(SESSION_ID, file), file);
       assert.equal(sessionState.turnCount, 1);
       assert.equal(sessionState.pendingTurnEvents.length, 0);
       assert.ok(sessionState.offset > 0);
@@ -362,7 +362,7 @@ describe("emitNewTurnsFromRollout state handling", () => {
         completionRetryDelaysMs: [10, 20, 30],
       });
       assert.equal(n, 1);
-      const sessionState = loadSessionState(getSessionStateKey(SESSION_ID, file));
+      const sessionState = loadSessionState(getSessionStateKey(SESSION_ID, file), file);
       assert.equal(sessionState.turnCount, 1);
       assert.equal(sessionState.pendingTurnEvents.length, 0);
     } finally {
@@ -381,7 +381,7 @@ describe("emitNewTurnsFromRollout state handling", () => {
         completionRetryDelaysMs: [1],
       });
       assert.equal(n, 1);
-      const sessionState = loadSessionState(getSessionStateKey(SESSION_ID, file));
+      const sessionState = loadSessionState(getSessionStateKey(SESSION_ID, file), file);
       assert.equal(sessionState.turnCount, 1);
       assert.equal(sessionState.pendingTurnEvents.length, 0);
     } finally {
@@ -443,6 +443,32 @@ describe("emitNewTurnsFromRollout state handling", () => {
       assert.equal(calls, 0);
       n = await emitNewTurnsFromRollout(new TraceEmitter(config), config, SESSION_ID, file, { exportFn });
       assert.equal(n, 1);
+    } finally {
+      process.env.CODEX_LMNR_STATE_DIR = BASELINE_STATE_DIR;
+    }
+  });
+
+  it("continues a session from the pre-upgrade shared state file", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "lmnr-codex-state-migrate-"));
+    process.env.CODEX_LMNR_STATE_DIR = stateDir;
+    try {
+      const turn1 = [sessionMetaLine(), turnContextLine(), userMessageLine("q1"), assistantMessageLine("a1"), taskCompleteLine()];
+      const file = writeRollout(turn1);
+      const offset = fs.statSync(file).size;
+      fs.appendFileSync(file, [userMessageLine("q2"), assistantMessageLine("a2"), taskCompleteLine()].map((r) => JSON.stringify(r)).join("\n") + "\n");
+      const key = getSessionStateKey(SESSION_ID, file);
+      fs.writeFileSync(path.join(stateDir, "lmnr_state.json"), JSON.stringify({ [key]: { offset, buffer: "", turnCount: 1, pendingTurnEvents: [], lastModel: "m", meta: {} } }));
+
+      const names: string[] = [];
+      const n = await emitNewTurnsFromRollout(new TraceEmitter(config), config, SESSION_ID, file, {
+        exportFn: async (_config, spans) => {
+          names.push(...spans.filter((s) => s.name.startsWith("Codex - Turn")).map((s) => s.name));
+          return true;
+        },
+      });
+      assert.equal(n, 1);
+      assert.deepEqual(names, ["Codex - Turn 2 (5973b6c0)"]);
+      assert.equal(loadSessionState(key, file).lineCount, turn1.length + 3);
     } finally {
       process.env.CODEX_LMNR_STATE_DIR = BASELINE_STATE_DIR;
     }
