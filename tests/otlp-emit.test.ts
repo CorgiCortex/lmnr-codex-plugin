@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
+import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
@@ -15,7 +16,7 @@ import { decodeCodexRows } from "../src/codex-events.js";
 import type { LaminarConfig } from "../src/config.js";
 import { emitNewTurnsFromRollout, emitTurn, parseMcpToolName } from "../src/emit.js";
 import { getSessionState, getSessionStateKey, loadHookState, SessionState } from "../src/state.js";
-import { TraceEmitter } from "../src/tracer.js";
+import { capSpanAttributes, exportSpans, SPAN_BYTE_LIMIT, TraceEmitter } from "../src/tracer.js";
 import { buildTurns } from "../src/turns.js";
 import {
   assistantMessageLine,
@@ -236,6 +237,56 @@ describe("emitTurn span structure", () => {
   });
 });
 
+describe("export size and batching", () => {
+  it("caps a span's attributes below the server body limit with a visible marker", () => {
+    const capped = capSpanAttributes("LLM Call 1", { "gen_ai.input.messages": "\"x".repeat(3 * 1024 * 1024), "gen_ai.system": "openai" });
+    assert.deepEqual(Object.keys(capped), ["gen_ai.input.messages"]);
+    const value = capped["gen_ai.input.messages"]!;
+    assert.ok(Buffer.byteLength(JSON.stringify(value)) <= SPAN_BYTE_LIMIT);
+    assert.match(value, /\[lmnr-codex-plugin: truncated, span exceeded \d+ bytes; original 6291456 chars, sha256 [0-9a-f]{64}\]$/);
+  });
+
+  it("sends a trace root-first in requests of at most 1 MiB and retries a failed request", async () => {
+    const calls = Array.from({ length: 80 }, (_, i) => [
+      functionCallLine("shell", { i }, `call_${i}`),
+      functionCallOutputLine(`call_${i}`, "y".repeat(19000)),
+    ]).flat();
+    const emitter = makeEmitter();
+    emitSimpleTurn(emitter, [turnContextLine(), userMessageLine("go"), ...calls, assistantMessageLine("done"), taskCompleteLine()]);
+    const spans = emitter.takeSpans();
+
+    const bodies: any[] = [];
+    let requests = 0;
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        requests += 1;
+        const body = Buffer.concat(chunks);
+        if (requests === 1) {
+          res.writeHead(503).end();
+          return;
+        }
+        assert.ok(body.length <= 1024 * 1024);
+        bodies.push(JSON.parse(body.toString()));
+        res.writeHead(200, { "Content-Type": "application/json" }).end("{}");
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const port = (server.address() as any).port;
+      const ok = await exportSpans({ apiKey: "k", baseUrl: `http://127.0.0.1:${port}`, userId: null, metadata: {} }, spans);
+      assert.equal(ok, true);
+    } finally {
+      server.close();
+    }
+    const sent = bodies.map((b) => b.resourceSpans[0].scopeSpans[0].spans);
+    assert.ok(sent.length >= 2);
+    assert.equal(sent[0][0].name, "Codex - Turn 1 (5973b6c0)");
+    assert.equal(sent.flat().length, spans.length);
+  });
+});
+
 describe("parseMcpToolName", () => {
   it("parses server and tool", () => {
     assert.deepEqual(parseMcpToolName("mcp__filesystem__write_file"), { server: "filesystem", tool: "write_file" });
@@ -266,20 +317,21 @@ describe("emitNewTurnsFromRollout state handling", () => {
         taskCompleteLine(),
       ]);
 
-      // Failed export: nothing persisted, turn retried.
+      // Failed export: the turn is not counted and is kept for replay.
       let emitter = new TraceEmitter(config);
       let n = await emitNewTurnsFromRollout(emitter, config, SESSION_ID, file, { exportFn: async () => false });
       assert.equal(n, 0);
       let sessionState = getSessionState(loadHookState(), getSessionStateKey(SESSION_ID, file));
       assert.equal(sessionState.turnCount, 0);
-      assert.equal(sessionState.offset, 0);
+      assert.ok(sessionState.pendingTurnEvents.length > 0);
 
-      // Successful export: offset + turnCount advance.
+      // Successful export: the replayed turn is exported and counted.
       emitter = new TraceEmitter(config);
       n = await emitNewTurnsFromRollout(emitter, config, SESSION_ID, file, { exportFn: async () => true });
       assert.equal(n, 1);
       sessionState = getSessionState(loadHookState(), getSessionStateKey(SESSION_ID, file));
       assert.equal(sessionState.turnCount, 1);
+      assert.equal(sessionState.pendingTurnEvents.length, 0);
       assert.ok(sessionState.offset > 0);
 
       // Second run with no new rows emits nothing.
@@ -333,6 +385,45 @@ describe("emitNewTurnsFromRollout state handling", () => {
     }
   });
 
+  it("records progress per turn: exported turns are not re-sent after a later turn fails", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "lmnr-codex-state-progress-"));
+    process.env.CODEX_LMNR_STATE_DIR = stateDir;
+    try {
+      const file = writeRollout([
+        sessionMetaLine(),
+        turnContextLine(),
+        userMessageLine("q1"),
+        assistantMessageLine("a1"),
+        taskCompleteLine(),
+        userMessageLine("q2"),
+        assistantMessageLine("a2"),
+        taskCompleteLine(),
+      ]);
+      const roots = (spans: ReadableSpan[]) => spans.filter((s) => s.name.startsWith("Codex - Turn")).map((s) => s.name);
+      const sent: string[] = [];
+      let n = await emitNewTurnsFromRollout(new TraceEmitter(config), config, SESSION_ID, file, {
+        exportFn: async (_config, spans) => {
+          if (roots(spans).includes("Codex - Turn 2 (5973b6c0)")) {
+            return false;
+          }
+          sent.push(...roots(spans));
+          return true;
+        },
+      });
+      assert.equal(n, 1);
+      n = await emitNewTurnsFromRollout(new TraceEmitter(config), config, SESSION_ID, file, {
+        exportFn: async (_config, spans) => {
+          sent.push(...roots(spans));
+          return true;
+        },
+      });
+      assert.equal(n, 1);
+      assert.deepEqual(sent, ["Codex - Turn 1 (5973b6c0)", "Codex - Turn 2 (5973b6c0)"]);
+    } finally {
+      process.env.CODEX_LMNR_STATE_DIR = BASELINE_STATE_DIR;
+    }
+  });
+
   it("turn numbering continues across runs", async () => {
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "lmnr-codex-state2-"));
     process.env.CODEX_LMNR_STATE_DIR = stateDir;
@@ -352,9 +443,14 @@ describe("emitNewTurnsFromRollout state handling", () => {
         [userMessageLine("q2"), assistantMessageLine("a2"), taskCompleteLine()].map((r) => JSON.stringify(r)).join("\n") + "\n"
       );
       emitter = new TraceEmitter(config);
-      const n = await emitNewTurnsFromRollout(emitter, config, SESSION_ID, file, { exportFn: async () => true });
+      const names: string[] = [];
+      const n = await emitNewTurnsFromRollout(emitter, config, SESSION_ID, file, {
+        exportFn: async (_config, spans) => {
+          names.push(...spans.map((s) => s.name));
+          return true;
+        },
+      });
       assert.equal(n, 1);
-      const names = emitter.spans.map((s) => s.name);
       assert.ok(names.includes(`Codex - Turn 2 (5973b6c0)`));
     } finally {
       process.env.CODEX_LMNR_STATE_DIR = BASELINE_STATE_DIR;

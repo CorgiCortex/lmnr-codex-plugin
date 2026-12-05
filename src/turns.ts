@@ -44,6 +44,11 @@ class TurnAssemblyState {
   // Context not yet attached to a turn or step. Each context event is recorded
   // in exactly one turn's events (for replay of held turns) once attached.
   pendingContext: ContextEvent[] = [];
+  // Base instructions from session_meta. Codex sends them ahead of the first
+  // model request unless the rollout records its own base-instructions
+  // message, so they wait for that request and are dropped if such a message
+  // arrives first.
+  sessionMetaBase: ContextEvent | null = null;
 
   constructor(initialModel: string | null) {
     this.model = initialModel;
@@ -79,6 +84,12 @@ function openStep(state: TurnAssemblyState, timestamp: Json): Step | null {
   if (state.currentStep === null || state.stepClosed) {
     const context = takePendingContext(state);
     state.currentTurn.events.push(...context);
+    if (state.sessionMetaBase !== null) {
+      // First model request of the session: base instructions lead its input.
+      state.currentTurn.contextMessages.unshift(state.sessionMetaBase.message);
+      state.currentTurn.events.unshift(state.sessionMetaBase);
+      state.sessionMetaBase = null;
+    }
     state.currentStep = {
       contextMessages: context.map((e) => e.message),
       reasoningText: "",
@@ -96,16 +107,16 @@ function openStep(state: TurnAssemblyState, timestamp: Json): Step | null {
 }
 
 /**
- * Close the current turn. `final` marks the end of the batch, where an
- * incomplete turn may be held and replayed with its own events.
+ * Close the current turn. `holdable` marks the last turn of a batch whose
+ * caller holds incomplete trailing turns and replays them with their events.
  */
-function closeTurn(state: TurnAssemblyState, turns: Turn[], final = false): void {
+function closeTurn(state: TurnAssemblyState, turns: Turn[], holdable = false): void {
   const turn = state.currentTurn;
   if (turn === null) {
     return;
   }
   turn.model = state.model;
-  if (turn.steps.length === 0 && turn.contextMessages.length > 0 && (turn.completed || !final)) {
+  if (turn.steps.length === 0 && turn.contextMessages.length > 0 && (turn.completed || !holdable)) {
     // No model request carried this context (e.g. aborted before any output)
     // and none will; the next request still sees it, so hand it on.
     const context = turn.events.filter((e): e is ContextEvent => e.kind === "context_message");
@@ -162,8 +173,12 @@ function handleEvent(event: CodexEvent, state: TurnAssemblyState, turns: Turn[])
       }
       return;
     case "context_message":
+      if (event.message.origin === "session_meta") {
+        state.sessionMetaBase = event;
+        return;
+      }
       if (event.message.origin === "base_instructions") {
-        state.pendingContext = state.pendingContext.filter((e) => e.message.origin !== "session_meta");
+        state.sessionMetaBase = null;
       }
       state.pendingContext.push(event);
       // New model input: any further output belongs to the next request.
@@ -248,9 +263,10 @@ export interface BuildTurnsResult {
  * Groups decoded Codex events into turns: a real user message opens a turn;
  * response events form steps; turn_complete / turn_aborted closes timing.
  * `initialModel` carries the model across incremental batches (the
- * turn_context event may have landed in an earlier batch).
+ * turn_context event may have landed in an earlier batch). `holdIncomplete`
+ * says the caller holds an incomplete trailing turn for replay.
  */
-export function buildTurns(events: CodexEvent[], initialModel: string | null = null): BuildTurnsResult {
+export function buildTurns(events: CodexEvent[], initialModel: string | null = null, holdIncomplete = false): BuildTurnsResult {
   const turns: Turn[] = [];
   const state = new TurnAssemblyState(initialModel);
 
@@ -258,6 +274,7 @@ export function buildTurns(events: CodexEvent[], initialModel: string | null = n
     handleEvent(event, state, turns);
   }
 
-  closeTurn(state, turns, true);
-  return { turns, lastModel: state.model, pendingContext: state.pendingContext };
+  closeTurn(state, turns, holdIncomplete);
+  const pendingContext = state.sessionMetaBase ? [state.sessionMetaBase, ...state.pendingContext] : state.pendingContext;
+  return { turns, lastModel: state.model, pendingContext };
 }

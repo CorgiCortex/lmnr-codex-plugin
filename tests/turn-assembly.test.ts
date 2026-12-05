@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -250,6 +251,28 @@ describe("incremental rollout reading", () => {
     fs.writeFileSync(file, rows.map((r) => JSON.stringify(r)).join("\n") + (trailingNewline ? "\n" : ""), "utf-8");
     return file;
   };
+
+  it("replaces base64 data URLs with references to their rollout line", () => {
+    const png = Buffer.from("not really a png");
+    const b64 = png.toString("base64");
+    const sha256 = crypto.createHash("sha256").update(png).digest("hex");
+    const file = writeRollout([sessionMetaLine(), userMessageLine("hi")], false);
+    let state = new SessionState();
+    [, state] = readNewJsonl(file, state); // line 2 is unterminated and flushed
+    const output = [
+      { type: "input_image", image_url: `data:image/png;base64,${b64}` },
+      { type: "input_text", text: `saved data:application/pdf;base64,${b64} ok` },
+    ];
+    fs.appendFileSync(file, "\n" + JSON.stringify(functionCallOutputLine("call_1", output)) + "\n");
+    let batch: any[];
+    [batch, state] = readNewJsonl(file, state);
+    const ref = { sha256, bytes: png.length, source: `${path.basename(file)}#L3` };
+    assert.deepEqual(batch[0].payload.output[0], { type: "image_ref", mime: "image/png", ...ref });
+    assert.equal(
+      batch[0].payload.output[1].text,
+      `saved ${JSON.stringify({ type: "data_ref", sha256, mime: "application/pdf", bytes: png.length, source: ref.source })} ok`
+    );
+  });
 
   it("reads rows incrementally by byte offset", () => {
     const rows = [sessionMetaLine(), turnContextLine(), userMessageLine("hi")];

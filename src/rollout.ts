@@ -2,6 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { codexHome, MAX_CHARS } from "./config.js";
+import { parseRolloutLine } from "./data-refs.js";
 import { debug } from "./logger.js";
 import type { SessionState } from "./state.js";
 import type { Json, Row } from "./types.js";
@@ -92,14 +93,16 @@ export function findRolloutPathForThread(threadId: string): string | null {
  * without a trailing newline), parse and return it. A genuinely partial line
  * always fails JSON.parse and stays buffered.
  */
-function flushBufferedRow(sessionState: SessionState): Row[] {
+function flushBufferedRow(transcriptPath: string, sessionState: SessionState): Row[] {
   const line = sessionState.buffer.trim();
   if (!line) {
     sessionState.buffer = "";
     return [];
   }
   try {
-    const row = JSON.parse(line);
+    // Its newline, when it lands, arrives as an empty first line of the next
+    // read; lineCount is advanced then.
+    const row = parseRolloutLine(line, path.basename(transcriptPath), sessionState.lineCount + 1);
     sessionState.buffer = "";
     debug("flushed complete unterminated final rollout line");
     return [row];
@@ -118,17 +121,17 @@ function flushBufferedRow(sessionState: SessionState): Row[] {
  */
 export function readNewJsonl(transcriptPath: string, sessionState: SessionState): [Row[], SessionState] {
   const [msgs, state] = readNewJsonlIncremental(transcriptPath, sessionState);
-  msgs.push(...flushBufferedRow(state));
+  msgs.push(...flushBufferedRow(transcriptPath, state));
   return [msgs, state];
 }
+
+const READ_CHUNK_BYTES = 16 * 1024 * 1024;
 
 function readNewJsonlIncremental(transcriptPath: string, sessionState: SessionState): [Row[], SessionState] {
   if (!fs.existsSync(transcriptPath)) {
     return [[], sessionState];
   }
 
-  let chunk: Buffer;
-  let newOffset: number;
   try {
     const fileSize = fs.statSync(transcriptPath).size;
     if (fileSize < sessionState.offset) {
@@ -140,17 +143,44 @@ function readNewJsonlIncremental(transcriptPath: string, sessionState: SessionSt
       debug(`rollout shrank (${fileSize} < ${sessionState.offset}); restarting`);
       sessionState.offset = 0;
       sessionState.buffer = "";
+      sessionState.lineCount = 0;
       sessionState.pendingTurnEvents = [];
       sessionState.lastModel = null;
     }
     const fd = fs.openSync(transcriptPath, "r");
     try {
-      const len = Math.max(0, fileSize - sessionState.offset);
-      chunk = Buffer.alloc(len);
-      if (len > 0) {
-        fs.readSync(fd, chunk, 0, len, sessionState.offset);
+      // Read in bounded chunks and parse line by line (base64 data URLs are
+      // replaced as each line is parsed), so a large window never sits in
+      // memory whole. State is committed only after the whole read succeeds.
+      const fileName = path.basename(transcriptPath);
+      const msgs: Row[] = [];
+      let lineCount = sessionState.lineCount;
+      let carry = Buffer.from(sessionState.buffer, "utf-8");
+      for (let pos = sessionState.offset; pos < fileSize; ) {
+        const chunk = Buffer.alloc(Math.min(READ_CHUNK_BYTES, fileSize - pos));
+        pos += fs.readSync(fd, chunk, 0, chunk.length, pos);
+        const data = carry.length > 0 ? Buffer.concat([carry, chunk]) : chunk;
+        let start = 0;
+        for (let nl = data.indexOf(0x0a, start); nl !== -1; nl = data.indexOf(0x0a, start)) {
+          const line = data.toString("utf-8", start, nl).trim();
+          start = nl + 1;
+          lineCount += 1;
+          if (!line) {
+            continue;
+          }
+          try {
+            msgs.push(parseRolloutLine(line, fileName, lineCount));
+          } catch {
+            // Skip malformed lines.
+          }
+        }
+        // The rest may be an incomplete line.
+        carry = Buffer.from(data.subarray(start));
       }
-      newOffset = fileSize;
+      sessionState.buffer = carry.toString("utf-8");
+      sessionState.lineCount = lineCount;
+      sessionState.offset = fileSize;
+      return [msgs, sessionState];
     } finally {
       fs.closeSync(fd);
     }
@@ -158,29 +188,4 @@ function readNewJsonlIncremental(transcriptPath: string, sessionState: SessionSt
     debug(`readNewJsonl failed: ${e}`);
     return [[], sessionState];
   }
-
-  if (chunk.length === 0) {
-    return [[], sessionState];
-  }
-
-  const text = chunk.toString("utf-8");
-  const combined = sessionState.buffer + text;
-  const lines = combined.split("\n");
-  // The last element may be an incomplete line.
-  sessionState.buffer = lines[lines.length - 1] ?? "";
-  sessionState.offset = newOffset;
-
-  const msgs: Row[] = [];
-  for (const rawLine of lines.slice(0, -1)) {
-    const line = rawLine.trim();
-    if (!line) {
-      continue;
-    }
-    try {
-      msgs.push(JSON.parse(line));
-    } catch {
-      continue;
-    }
-  }
-  return [msgs, sessionState];
 }

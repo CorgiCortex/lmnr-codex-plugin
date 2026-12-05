@@ -15,6 +15,7 @@ import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-http";
 import { JsonTraceSerializer } from "@opentelemetry/otlp-transformer";
 import { Resource } from "@opentelemetry/resources";
 import { BasicTracerProvider, type ReadableSpan, type SpanProcessor } from "@opentelemetry/sdk-trace-base";
+import * as crypto from "node:crypto";
 import { EXPORT_TIMEOUT_S, type LaminarConfig } from "./config.js";
 import { debug, info } from "./logger.js";
 import type { Json } from "./types.js";
@@ -144,6 +145,11 @@ export class TraceEmitter {
     return this.processor.spans;
   }
 
+  /** Remove and return the finished spans collected so far. */
+  takeSpans(): ReadableSpan[] {
+    return this.processor.spans.splice(0);
+  }
+
   startSpan(name: string, startTime: Date, attributes: Record<string, Json>, parent: SpanHandle | null): SpanHandle {
     const parentCtx = parent ? parent.context : this.rootParentContext;
     const span = this.tracer.startSpan(
@@ -152,20 +158,74 @@ export class TraceEmitter {
       parentCtx
     );
     span.setStatus({ code: SpanStatusCode.OK });
-    return new SpanHandle(span, startTime);
+    return new SpanHandle(name, span, startTime, attributes);
   }
+}
+
+// Laminar app-server's default HTTP body limit is 5 MiB (HTTP_PAYLOAD_LIMIT =
+// 5_242_880 in v0.3.1). Each span's attribute content is capped below it so a
+// span sent alone always fits, and one huge span cannot block a session.
+export const SPAN_BYTE_LIMIT = 4 * 1024 * 1024;
+
+/** Size of a string attribute as it appears in the OTLP JSON body (escaped). */
+function jsonBytes(s: string): number {
+  return Buffer.byteLength(JSON.stringify(s), "utf-8");
+}
+
+/**
+ * Truncate the largest string attributes until their total serialized size fits
+ * SPAN_BYTE_LIMIT. Returns only the replaced attributes.
+ */
+export function capSpanAttributes(spanName: string, attributes: Record<string, Json>): Record<string, string> {
+  const sizes = new Map<string, number>();
+  let total = 0;
+  for (const [key, value] of Object.entries(attributes)) {
+    if (typeof value === "string") {
+      const n = jsonBytes(value) + key.length;
+      sizes.set(key, n);
+      total += n;
+    }
+  }
+  const replaced: Record<string, string> = {};
+  if (total <= SPAN_BYTE_LIMIT) {
+    return replaced;
+  }
+  for (const key of [...sizes.keys()].sort((a, b) => sizes.get(b)! - sizes.get(a)!)) {
+    if (total <= SPAN_BYTE_LIMIT) {
+      break;
+    }
+    const value = attributes[key] as string;
+    const size = sizes.get(key)!;
+    const marker =
+      `\n…[lmnr-codex-plugin: truncated, span exceeded ${SPAN_BYTE_LIMIT} bytes; ` +
+      `original ${value.length} chars, sha256 ${crypto.createHash("sha256").update(value, "utf-8").digest("hex")}]`;
+    const budget = Math.max(0, size - (total - SPAN_BYTE_LIMIT) - jsonBytes(marker) - key.length);
+    let keep = Math.floor((value.length * budget) / size);
+    while (keep > 0 && jsonBytes(value.slice(0, keep)) > budget) {
+      keep = Math.floor(keep * 0.9);
+    }
+    const truncated = value.slice(0, keep) + marker;
+    replaced[key] = truncated;
+    total += jsonBytes(truncated) + key.length - size;
+  }
+  info(`Span "${spanName}" exceeded ${SPAN_BYTE_LIMIT} bytes; truncated ${Object.keys(replaced).join(", ")}`);
+  return replaced;
 }
 
 /** A mutable span under construction; end() finalizes it into the emitter. */
 export class SpanHandle {
   readonly context: Context;
+  private readonly name: string;
   private readonly span: Span;
   private readonly startTime: Date;
+  private readonly attributes: Record<string, Json>;
   private ended = false;
 
-  constructor(span: Span, startTime: Date) {
+  constructor(name: string, span: Span, startTime: Date, attributes: Record<string, Json>) {
+    this.name = name;
     this.span = span;
     this.startTime = startTime;
+    this.attributes = { ...attributes };
     this.context = trace.setSpan(ROOT_CONTEXT, span);
   }
 
@@ -178,6 +238,7 @@ export class SpanHandle {
   }
 
   setAttributes(attributes: Record<string, Json>): void {
+    Object.assign(this.attributes, attributes);
     this.span.setAttributes(toOtelAttributes(attributes));
   }
 
@@ -186,6 +247,7 @@ export class SpanHandle {
       return;
     }
     this.ended = true;
+    this.span.setAttributes(capSpanAttributes(this.name, this.attributes));
     let end = endTime ?? this.startTime;
     if (end.getTime() < this.startTime.getTime()) {
       end = this.startTime;
@@ -217,54 +279,103 @@ export function startSpan(emitter: TraceEmitter, args: StartSpanArgs): SpanHandl
 
 // Leave headroom below the self-hosted app-server's default 5 MiB limit.
 const EXPORT_BATCH_BYTES = 1024 * 1024;
+// Bounded in-run retries for a failed batch (network blip, server restart).
+const EXPORT_RETRY_DELAYS_MS = [500, 2000];
 
-/** Measure the actual OTLP JSON envelope, including UTF-8 and escaping. */
-function* exportBatches(spans: ReadableSpan[]): Generator<ReadableSpan[]> {
+function serializedBytes(spans: ReadableSpan[]): number {
   const bytes = JsonTraceSerializer.serializeRequest(spans);
   if (bytes === undefined) {
     throw new Error("Could not serialize OTLP spans");
   }
-  if (bytes.byteLength <= EXPORT_BATCH_BYTES || spans.length === 1) {
-    // A span cannot be split without changing its meaning. Send an oversized
-    // span alone and let the server decide whether to accept it.
-    if (bytes.byteLength > EXPORT_BATCH_BYTES) {
-      info(`Single OTLP span exceeds batch target: ${bytes.byteLength} bytes`);
-    }
-    yield spans;
-    return;
-  }
-  const middle = Math.floor(spans.length / 2);
-  yield* exportBatches(spans.slice(0, middle));
-  yield* exportBatches(spans.slice(middle));
+  return bytes.byteLength;
 }
 
-/** True only after every batch succeeds; callers retain state on any failure. */
-async function exportSpans(emitter: TraceEmitter, deadline: number): Promise<boolean> {
-  const spans = emitter.spans;
+/**
+ * Split one trace's spans into requests of at most EXPORT_BATCH_BYTES (a span
+ * larger than that, at most SPAN_BYTE_LIMIT, goes alone). Root spans come
+ * first so a trace is never stored with children but no root.
+ */
+function* exportBatches(spans: ReadableSpan[]): Generator<ReadableSpan[]> {
+  const ids = new Set(spans.map((s) => s.spanContext().spanId));
+  const isRoot = (s: ReadableSpan) => !s.parentSpanId || !ids.has(s.parentSpanId);
+  let batch: ReadableSpan[] = [];
+  let batchBytes = 0;
+  for (const span of [...spans.filter(isRoot), ...spans.filter((s) => !isRoot(s))]) {
+    const bytes = serializedBytes([span]);
+    if (batch.length > 0 && batchBytes + bytes > EXPORT_BATCH_BYTES) {
+      yield batch;
+      batch = [];
+      batchBytes = 0;
+    }
+    batch.push(span);
+    batchBytes += bytes;
+  }
+  if (batch.length > 0) {
+    yield batch;
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * One request with a hard timeout so a hung connection can't stall Codex.
+ * A request that times out may still land; the turn is then re-sent
+ * (at-least-once).
+ */
+async function exportBatch(exporter: OTLPTraceExporter, batch: ReadableSpan[]): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<ExportResult>((resolve) => {
+    timer = setTimeout(
+      () => resolve({ code: ExportResultCode.FAILED, error: new Error("export timed out") }),
+      Math.round((EXPORT_TIMEOUT_S + 1) * 1000)
+    );
+  });
+  try {
+    const result = await Promise.race([
+      new Promise<ExportResult>((resolve) => exporter.export(batch, resolve)),
+      timeout,
+    ]);
+    if (result.code !== ExportResultCode.SUCCESS) {
+      info(`OTLP export failed (${batch.length} span(s)): ${result.error ?? "unknown error"}`);
+      return false;
+    }
+    debug(`OTLP export: ${batch.length} span(s)`);
+    return true;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Export one trace's spans; true only after every batch succeeds. Each batch
+ * has its own timeout and is retried a bounded number of times, so a large
+ * turn can take as long as it needs while one failing batch costs at most
+ * EXPORT_RETRY_DELAYS_MS.length + 1 attempts.
+ */
+export async function exportSpans(config: LaminarConfig, spans: ReadableSpan[]): Promise<boolean> {
   if (spans.length === 0) {
     return true;
   }
   const exporter = new OTLPTraceExporter({
-    url: `${emitter.config.baseUrl}/v1/traces`,
-    headers: { Authorization: `Bearer ${emitter.config.apiKey}` },
+    url: `${config.baseUrl}/v1/traces`,
+    headers: { Authorization: `Bearer ${config.apiKey}` },
     timeoutMillis: Math.round(EXPORT_TIMEOUT_S * 1000),
   });
   try {
     for (const batch of exportBatches(spans)) {
-      // The hard timeout may already have returned to the caller. Do not start
-      // further requests after it, even if an in-flight export later succeeds.
-      if (Date.now() >= deadline) {
-        info("OTLP export deadline reached; remaining batches will be retried");
+      let ok = await exportBatch(exporter, batch);
+      for (const delayMs of EXPORT_RETRY_DELAYS_MS) {
+        if (ok) {
+          break;
+        }
+        await sleep(delayMs);
+        ok = await exportBatch(exporter, batch);
+      }
+      if (!ok) {
         return false;
       }
-      const result = await new Promise<ExportResult>((resolve) => {
-        exporter.export(batch, resolve);
-      });
-      if (result.code !== ExportResultCode.SUCCESS) {
-        info(`OTLP export failed: ${result.error ?? "unknown error"}`);
-        return false;
-      }
-      debug(`OTLP export: ${batch.length} span(s)`);
     }
     return true;
   } catch (e) {
@@ -275,26 +386,6 @@ async function exportSpans(emitter: TraceEmitter, deadline: number): Promise<boo
       await exporter.shutdown();
     } catch {
       // Ignore shutdown errors.
-    }
-  }
-}
-
-/**
- * Export capped by a hard timeout so a hung connection can't stall Codex.
- * Returns false on timeout (state is kept, turns retried next run).
- */
-export async function exportWithTimeout(emitter: TraceEmitter): Promise<boolean> {
-  const timeoutMs = Math.round((EXPORT_TIMEOUT_S + 1) * 1000);
-  const deadline = Date.now() + timeoutMs;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<boolean>((resolve) => {
-    timer = setTimeout(() => resolve(false), timeoutMs);
-  });
-  try {
-    return await Promise.race([exportSpans(emitter, deadline), timeout]);
-  } finally {
-    if (timer) {
-      clearTimeout(timer);
     }
   }
 }

@@ -30,8 +30,8 @@ codex plugin marketplace add lmnr-ai/lmnr-codex-plugin
 codex plugin add lmnr@lmnr
 ```
 
-This is a native Codex plugin: `.codex-plugin/plugin.json` declares a `Stop`
-hook (`hooks.json`) that runs the committed `dist/hook.cjs`. Codex snapshots the
+This is a native Codex plugin: `.codex-plugin/plugin.json` declares `Stop` and
+`SubagentStop` hooks (`hooks.json`) that run the committed `dist/hook.cjs`. Codex snapshots the
 plugin into its versioned cache and exposes that directory as `$PLUGIN_ROOT` when
 running the hook, so no launcher shims are needed.
 
@@ -64,8 +64,12 @@ state/lock/log files; `CODEX_LMNR_MAX_CHARS` caps captured text fields (default
 - Codex writes rollouts under `~/.codex/sessions/YYYY/MM/DD/`.
 - The hook incrementally reads appended bytes, decodes raw Codex rows into normalized events, assembles turns, and exports spans to `{LMNR_BASE_URL}/v1/traces` using OTLP/HTTP JSON.
 - Span timestamps are backdated to rollout timestamps.
-- OTLP requests are split at span boundaries using their serialized JSON byte size, targeting at most 1 MiB per request. An individually oversized span is sent alone; a server rejection is logged and retains the pending state. The existing hook export deadline still applies to the entire batch sequence.
-- Export is at-least-once: offsets advance only after every batch exports successfully, so transient failures retry and may duplicate rather than lose traces.
+- `Stop` handles root-agent turns. Thread-spawned subagent turns fire only `SubagentStop` (Codex 0.163–0.172), whose `session_id` / `transcript_path` are the parent's; the hook reads the subagent's own `agent_transcript_path` (state keyed by `agent_id`) and never touches the parent's rollout, which may still be mid-turn.
+- Base64 data URLs (screenshots and other images in tool outputs and messages, PDFs, ...) are never exported. Each is replaced by a reference such as `{"type":"image_ref","sha256":"…","mime":"image/png","bytes":123,"source":"rollout-….jsonl#L42"}` (`data_ref` for non-images): the hash and size of the decoded bytes and the rollout line that holds them. This is always on.
+- Each span's attributes are capped at 4 MiB of serialized JSON, below the self-hosted app-server's default 5 MiB HTTP body limit (`HTTP_PAYLOAD_LIMIT`). Over the cap, the largest attributes are cut and end with `…[lmnr-codex-plugin: truncated, span exceeded … bytes; original … chars, sha256 …]`, and the hook log records it.
+- Each turn is one trace, exported on its own: its spans go root-first in requests of at most 1 MiB. Each request has its own timeout (`EXPORT_TIMEOUT_S` + 1 s) and is retried twice (after 0.5 s and 2 s) within the hook run.
+- Progress is per turn: a turn counts once all of its spans are exported. On a failure that turn and the later ones are kept and replayed on the next hook run of the same session; turns already exported are not re-sent. A turn whose export failed part-way is re-sent whole (at-least-once, possibly a partial duplicate trace).
+- Known limitation: there is no background re-delivery. If export still fails after the in-run retries, the turn waits for the next `Stop` / `SubagentStop` of the same thread; a session whose last turn fails is not exported until that thread runs again.
 - Trailing incomplete turns are retried briefly, then held or emitted if they already contain renderable model output.
 
 ## Development

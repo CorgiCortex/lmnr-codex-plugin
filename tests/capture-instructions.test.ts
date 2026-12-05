@@ -30,7 +30,7 @@ const AGENTS_MD = "# AGENTS.md instructions for /home/dev/project\n\n<INSTRUCTIO
 const ENV_CONTEXT = "<environment_context>\n  <cwd>/home/dev/project</cwd>\n</environment_context>";
 
 function llmInputs(rows: any[]): Record<string, any[]> {
-  const { turns } = buildTurns(decodeCodexRows(rows));
+  const turns = buildTurns(decodeCodexRows(rows)).turns.filter((t) => t.steps.length > 0);
   assert.equal(turns.length, 1);
   const emitter = new TraceEmitter({ apiKey: "k", baseUrl: "http://localhost:1", userId: null, metadata: {} });
   emitTurn(emitter, emitter.config, SESSION_ID, 1, turns[0]!, "/tmp/rollout-x.jsonl", new SessionState());
@@ -83,6 +83,25 @@ describe("CODEX_LMNR_CAPTURE_INSTRUCTIONS", () => {
     assert.deepEqual(inputs["LLM Call 1"], [
       { role: "developer", content: "You are Codex." },
       { role: "user", content: "hi" },
+    ]);
+  });
+
+  it("records base instructions once when a goal message precedes the recorded copy", () => {
+    // Goal mode: a user-role goal message opens a turn without model output
+    // before Codex records its base-instructions message.
+    const inputs = llmInputs([
+      sessionMetaLine({ base_instructions: { text: "session_meta base" } }),
+      userMessageLine('<codex_internal_context source="user_goal">ship it</codex_internal_context>'),
+      developerMessageLine("You are Codex.", ["model.base_instructions"]),
+      userMessageLine(AGENTS_MD),
+      userMessageLine('<codex_internal_context source="goal">Continue</codex_internal_context>'),
+      assistantMessageLine("working"),
+      taskCompleteLine(),
+    ]);
+    assert.deepEqual(inputs["LLM Call 1"], [
+      { role: "developer", content: "You are Codex." },
+      { role: "user", content: AGENTS_MD },
+      { role: "user", content: '<codex_internal_context source="goal">Continue</codex_internal_context>' },
     ]);
   });
 

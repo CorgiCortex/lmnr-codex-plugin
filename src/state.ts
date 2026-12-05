@@ -11,6 +11,7 @@ export type GlobalState = Record<string, any>;
 export class SessionState {
   offset: number; // Last byte read from the rollout file.
   buffer: string; // Partial JSONL line kept between hook runs.
+  lineCount: number; // Newline-terminated lines before offset (for data-ref line numbers).
   turnCount: number; // Turns already emitted for this session.
   // Decoded events of an incomplete trailing turn (no task_complete / assistant
   // output yet) held back so the next hook run replays them together with the
@@ -24,6 +25,7 @@ export class SessionState {
   constructor(init: Partial<SessionState> = {}) {
     this.offset = init.offset ?? 0;
     this.buffer = init.buffer ?? "";
+    this.lineCount = init.lineCount ?? 0;
     this.turnCount = init.turnCount ?? 0;
     this.pendingTurnEvents = init.pendingTurnEvents ?? [];
     this.lastModel = init.lastModel ?? null;
@@ -59,6 +61,7 @@ export function getSessionState(globalState: GlobalState, key: string): SessionS
   return new SessionState({
     offset: Number(s.offset ?? 0),
     buffer: String(s.buffer ?? ""),
+    lineCount: Number(s.lineCount ?? 0),
     turnCount: Number(s.turnCount ?? 0),
     pendingTurnEvents,
     lastModel: typeof s.lastModel === "string" ? s.lastModel : null,
@@ -70,6 +73,7 @@ export function updateSessionState(globalState: GlobalState, key: string, sessio
   globalState[key] = {
     offset: sessionState.offset,
     buffer: sessionState.buffer,
+    lineCount: sessionState.lineCount,
     turnCount: sessionState.turnCount,
     pendingTurnEvents: sessionState.pendingTurnEvents,
     lastModel: sessionState.lastModel,

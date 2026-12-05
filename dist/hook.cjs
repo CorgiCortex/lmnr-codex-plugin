@@ -466,11 +466,11 @@ var require_graceful_fs = __commonJS({
         }
       });
     }
-    var debug2 = noop;
+    var debug3 = noop;
     if (util.debuglog)
-      debug2 = util.debuglog("gfs4");
+      debug3 = util.debuglog("gfs4");
     else if (/\bgfs4\b/i.test(process.env.NODE_DEBUG || ""))
-      debug2 = function() {
+      debug3 = function() {
         var m = util.format.apply(util, arguments);
         m = "GFS4: " + m.split(/\n/).join("\nGFS4: ");
         console.error(m);
@@ -505,7 +505,7 @@ var require_graceful_fs = __commonJS({
       }(fs6.closeSync);
       if (/\bgfs4\b/i.test(process.env.NODE_DEBUG || "")) {
         process.on("exit", function() {
-          debug2(fs6[gracefulQueue]);
+          debug3(fs6[gracefulQueue]);
           require("assert").equal(fs6[gracefulQueue].length, 0);
         });
       }
@@ -758,7 +758,7 @@ var require_graceful_fs = __commonJS({
       return fs7;
     }
     function enqueue(elem) {
-      debug2("ENQUEUE", elem[0].name, elem[1]);
+      debug3("ENQUEUE", elem[0].name, elem[1]);
       fs6[gracefulQueue].push(elem);
       retry();
     }
@@ -785,10 +785,10 @@ var require_graceful_fs = __commonJS({
       var startTime = elem[3];
       var lastTime = elem[4];
       if (startTime === void 0) {
-        debug2("RETRY", fn.name, args);
+        debug3("RETRY", fn.name, args);
         fn.apply(null, args);
       } else if (Date.now() - startTime >= 6e4) {
-        debug2("TIMEOUT", fn.name, args);
+        debug3("TIMEOUT", fn.name, args);
         var cb = args.pop();
         if (typeof cb === "function")
           cb.call(null, err);
@@ -797,7 +797,7 @@ var require_graceful_fs = __commonJS({
         var sinceStart = Math.max(lastTime - startTime, 1);
         var desiredDelay = Math.min(sinceStart * 1.2, 100);
         if (sinceAttempt >= desiredDelay) {
-          debug2("RETRY", fn.name, args);
+          debug3("RETRY", fn.name, args);
           fn.apply(null, args.concat([startTime]));
         } else {
           fs6[gracefulQueue].push(elem);
@@ -25391,9 +25391,62 @@ function decodeCodexRows(rows) {
 }
 
 // src/rollout.ts
-var crypto = __toESM(require("node:crypto"), 1);
+var crypto2 = __toESM(require("node:crypto"), 1);
 var fs3 = __toESM(require("node:fs"), 1);
 var path2 = __toESM(require("node:path"), 1);
+
+// src/data-refs.ts
+var crypto = __toESM(require("node:crypto"), 1);
+var DATA_URL = /data:([A-Za-z0-9.+-]+\/[A-Za-z0-9.+-]+)((?:;[A-Za-z0-9.+=-]+)*);base64,([A-Za-z0-9+/]+=*)/g;
+function dataRef(mime, base64, source) {
+  const bytes = Buffer.from(base64, "base64");
+  return {
+    type: mime.startsWith("image/") ? "image_ref" : "data_ref",
+    sha256: crypto.createHash("sha256").update(bytes).digest("hex"),
+    mime,
+    bytes: bytes.length,
+    source
+  };
+}
+function replaceInString(s, source) {
+  let whole = null;
+  const replaced = s.replace(DATA_URL, (match, mime, _params, base64) => {
+    const ref = dataRef(mime, base64, source);
+    if (match.length === s.length) {
+      whole = ref;
+    }
+    return JSON.stringify(ref);
+  });
+  return whole ?? replaced;
+}
+function replaceDataUrls(value, source) {
+  if (typeof value === "string") {
+    return value.includes("base64,") ? replaceInString(value, source) : value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((v) => replaceDataUrls(v, source));
+  }
+  if (typeof value === "object" && value !== null) {
+    if (value.type === "input_image" && typeof value.image_url === "string") {
+      const ref = replaceDataUrls(value.image_url, source);
+      if (typeof ref === "object" && ref !== null) {
+        return ref;
+      }
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = replaceDataUrls(v, source);
+    }
+    return out;
+  }
+  return value;
+}
+function parseRolloutLine(line, fileName, lineNo) {
+  const row = JSON.parse(line);
+  return line.includes("base64,") ? replaceDataUrls(row, `${fileName}#L${lineNo}`) : row;
+}
+
+// src/rollout.ts
 function parseTimestamp(value) {
   if (typeof value === "object" && value !== null) {
     value = value.timestamp;
@@ -25419,7 +25472,7 @@ function truncateText(s, maxChars = MAX_CHARS) {
       truncated: true,
       orig_len: origLen,
       kept_len: head.length,
-      sha256: crypto.createHash("sha256").update(s, "utf-8").digest("hex")
+      sha256: crypto2.createHash("sha256").update(s, "utf-8").digest("hex")
     }
   ];
 }
@@ -25454,14 +25507,14 @@ function findRolloutPathForThread(threadId) {
   walk(sessionsDir, 0);
   return newest === null ? null : newest.path;
 }
-function flushBufferedRow(sessionState) {
+function flushBufferedRow(transcriptPath, sessionState) {
   const line = sessionState.buffer.trim();
   if (!line) {
     sessionState.buffer = "";
     return [];
   }
   try {
-    const row = JSON.parse(line);
+    const row = parseRolloutLine(line, path2.basename(transcriptPath), sessionState.lineCount + 1);
     sessionState.buffer = "";
     debug("flushed complete unterminated final rollout line");
     return [row];
@@ -25471,32 +25524,53 @@ function flushBufferedRow(sessionState) {
 }
 function readNewJsonl(transcriptPath, sessionState) {
   const [msgs, state] = readNewJsonlIncremental(transcriptPath, sessionState);
-  msgs.push(...flushBufferedRow(state));
+  msgs.push(...flushBufferedRow(transcriptPath, state));
   return [msgs, state];
 }
+var READ_CHUNK_BYTES = 16 * 1024 * 1024;
 function readNewJsonlIncremental(transcriptPath, sessionState) {
   if (!fs3.existsSync(transcriptPath)) {
     return [[], sessionState];
   }
-  let chunk;
-  let newOffset;
   try {
     const fileSize = fs3.statSync(transcriptPath).size;
     if (fileSize < sessionState.offset) {
       debug(`rollout shrank (${fileSize} < ${sessionState.offset}); restarting`);
       sessionState.offset = 0;
       sessionState.buffer = "";
+      sessionState.lineCount = 0;
       sessionState.pendingTurnEvents = [];
       sessionState.lastModel = null;
     }
     const fd = fs3.openSync(transcriptPath, "r");
     try {
-      const len = Math.max(0, fileSize - sessionState.offset);
-      chunk = Buffer.alloc(len);
-      if (len > 0) {
-        fs3.readSync(fd, chunk, 0, len, sessionState.offset);
+      const fileName = path2.basename(transcriptPath);
+      const msgs = [];
+      let lineCount = sessionState.lineCount;
+      let carry = Buffer.from(sessionState.buffer, "utf-8");
+      for (let pos = sessionState.offset; pos < fileSize; ) {
+        const chunk = Buffer.alloc(Math.min(READ_CHUNK_BYTES, fileSize - pos));
+        pos += fs3.readSync(fd, chunk, 0, chunk.length, pos);
+        const data = carry.length > 0 ? Buffer.concat([carry, chunk]) : chunk;
+        let start = 0;
+        for (let nl = data.indexOf(10, start); nl !== -1; nl = data.indexOf(10, start)) {
+          const line = data.toString("utf-8", start, nl).trim();
+          start = nl + 1;
+          lineCount += 1;
+          if (!line) {
+            continue;
+          }
+          try {
+            msgs.push(parseRolloutLine(line, fileName, lineCount));
+          } catch {
+          }
+        }
+        carry = Buffer.from(data.subarray(start));
       }
-      newOffset = fileSize;
+      sessionState.buffer = carry.toString("utf-8");
+      sessionState.lineCount = lineCount;
+      sessionState.offset = fileSize;
+      return [msgs, sessionState];
     } finally {
       fs3.closeSync(fd);
     }
@@ -25504,31 +25578,10 @@ function readNewJsonlIncremental(transcriptPath, sessionState) {
     debug(`readNewJsonl failed: ${e}`);
     return [[], sessionState];
   }
-  if (chunk.length === 0) {
-    return [[], sessionState];
-  }
-  const text = chunk.toString("utf-8");
-  const combined = sessionState.buffer + text;
-  const lines = combined.split("\n");
-  sessionState.buffer = lines[lines.length - 1] ?? "";
-  sessionState.offset = newOffset;
-  const msgs = [];
-  for (const rawLine of lines.slice(0, -1)) {
-    const line = rawLine.trim();
-    if (!line) {
-      continue;
-    }
-    try {
-      msgs.push(JSON.parse(line));
-    } catch {
-      continue;
-    }
-  }
-  return [msgs, sessionState];
 }
 
 // src/state.ts
-var crypto2 = __toESM(require("node:crypto"), 1);
+var crypto3 = __toESM(require("node:crypto"), 1);
 var fs4 = __toESM(require("node:fs"), 1);
 var import_proper_lockfile = __toESM(require_proper_lockfile(), 1);
 var SessionState = class {
@@ -25536,6 +25589,8 @@ var SessionState = class {
   // Last byte read from the rollout file.
   buffer;
   // Partial JSONL line kept between hook runs.
+  lineCount;
+  // Newline-terminated lines before offset (for data-ref line numbers).
   turnCount;
   // Turns already emitted for this session.
   // Decoded events of an incomplete trailing turn (no task_complete / assistant
@@ -25549,6 +25604,7 @@ var SessionState = class {
   constructor(init = {}) {
     this.offset = init.offset ?? 0;
     this.buffer = init.buffer ?? "";
+    this.lineCount = init.lineCount ?? 0;
     this.turnCount = init.turnCount ?? 0;
     this.pendingTurnEvents = init.pendingTurnEvents ?? [];
     this.lastModel = init.lastModel ?? null;
@@ -25568,7 +25624,7 @@ function loadHookState() {
 }
 function getSessionStateKey(sessionId, transcriptPath) {
   const raw = `${sessionId}::${transcriptPath}`;
-  return crypto2.createHash("sha256").update(raw, "utf-8").digest("hex");
+  return crypto3.createHash("sha256").update(raw, "utf-8").digest("hex");
 }
 function getSessionState(globalState, key) {
   const s = globalState[key] ?? {};
@@ -25576,6 +25632,7 @@ function getSessionState(globalState, key) {
   return new SessionState({
     offset: Number(s.offset ?? 0),
     buffer: String(s.buffer ?? ""),
+    lineCount: Number(s.lineCount ?? 0),
     turnCount: Number(s.turnCount ?? 0),
     pendingTurnEvents,
     lastModel: typeof s.lastModel === "string" ? s.lastModel : null,
@@ -25586,6 +25643,7 @@ function updateSessionState(globalState, key, sessionState) {
   globalState[key] = {
     offset: sessionState.offset,
     buffer: sessionState.buffer,
+    lineCount: sessionState.lineCount,
     turnCount: sessionState.turnCount,
     pendingTurnEvents: sessionState.pendingTurnEvents,
     lastModel: sessionState.lastModel,
@@ -25661,6 +25719,7 @@ var import_exporter_trace_otlp_http = __toESM(require_src5(), 1);
 var import_otlp_transformer = __toESM(require_src4(), 1);
 var import_resources = __toESM(require_src2(), 1);
 var import_sdk_trace_base = __toESM(require_src6(), 1);
+var crypto4 = __toESM(require("node:crypto"), 1);
 
 // src/util.ts
 function jsonDumps(value) {
@@ -25791,6 +25850,10 @@ var TraceEmitter = class {
   get spans() {
     return this.processor.spans;
   }
+  /** Remove and return the finished spans collected so far. */
+  takeSpans() {
+    return this.processor.spans.splice(0);
+  }
   startSpan(name, startTime, attributes, parent) {
     const parentCtx = parent ? parent.context : this.rootParentContext;
     const span = this.tracer.startSpan(
@@ -25799,17 +25862,59 @@ var TraceEmitter = class {
       parentCtx
     );
     span.setStatus({ code: SpanStatusCode.OK });
-    return new SpanHandle(span, startTime);
+    return new SpanHandle(name, span, startTime, attributes);
   }
 };
+var SPAN_BYTE_LIMIT = 4 * 1024 * 1024;
+function jsonBytes(s) {
+  return Buffer.byteLength(JSON.stringify(s), "utf-8");
+}
+function capSpanAttributes(spanName, attributes) {
+  const sizes = /* @__PURE__ */ new Map();
+  let total = 0;
+  for (const [key, value] of Object.entries(attributes)) {
+    if (typeof value === "string") {
+      const n = jsonBytes(value) + key.length;
+      sizes.set(key, n);
+      total += n;
+    }
+  }
+  const replaced = {};
+  if (total <= SPAN_BYTE_LIMIT) {
+    return replaced;
+  }
+  for (const key of [...sizes.keys()].sort((a, b) => sizes.get(b) - sizes.get(a))) {
+    if (total <= SPAN_BYTE_LIMIT) {
+      break;
+    }
+    const value = attributes[key];
+    const size = sizes.get(key);
+    const marker = `
+\u2026[lmnr-codex-plugin: truncated, span exceeded ${SPAN_BYTE_LIMIT} bytes; original ${value.length} chars, sha256 ${crypto4.createHash("sha256").update(value, "utf-8").digest("hex")}]`;
+    const budget = Math.max(0, size - (total - SPAN_BYTE_LIMIT) - jsonBytes(marker) - key.length);
+    let keep = Math.floor(value.length * budget / size);
+    while (keep > 0 && jsonBytes(value.slice(0, keep)) > budget) {
+      keep = Math.floor(keep * 0.9);
+    }
+    const truncated = value.slice(0, keep) + marker;
+    replaced[key] = truncated;
+    total += jsonBytes(truncated) + key.length - size;
+  }
+  info(`Span "${spanName}" exceeded ${SPAN_BYTE_LIMIT} bytes; truncated ${Object.keys(replaced).join(", ")}`);
+  return replaced;
+}
 var SpanHandle = class {
   context;
+  name;
   span;
   startTime;
+  attributes;
   ended = false;
-  constructor(span, startTime) {
+  constructor(name, span, startTime, attributes) {
+    this.name = name;
     this.span = span;
     this.startTime = startTime;
+    this.attributes = { ...attributes };
     this.context = trace.setSpan(ROOT_CONTEXT, span);
   }
   get traceId() {
@@ -25819,6 +25924,7 @@ var SpanHandle = class {
     return this.span.spanContext().spanId;
   }
   setAttributes(attributes) {
+    Object.assign(this.attributes, attributes);
     this.span.setAttributes(toOtelAttributes(attributes));
   }
   end(endTime) {
@@ -25826,6 +25932,7 @@ var SpanHandle = class {
       return;
     }
     this.ended = true;
+    this.span.setAttributes(capSpanAttributes(this.name, this.attributes));
     let end = endTime ?? this.startTime;
     if (end.getTime() < this.startTime.getTime()) {
       end = this.startTime;
@@ -25844,46 +25951,81 @@ function startSpan(emitter, args) {
   return emitter.startSpan(args.name, args.startTime ?? /* @__PURE__ */ new Date(), attrs, args.parent);
 }
 var EXPORT_BATCH_BYTES = 1024 * 1024;
-function* exportBatches(spans) {
+var EXPORT_RETRY_DELAYS_MS = [500, 2e3];
+function serializedBytes(spans) {
   const bytes = import_otlp_transformer.JsonTraceSerializer.serializeRequest(spans);
   if (bytes === void 0) {
     throw new Error("Could not serialize OTLP spans");
   }
-  if (bytes.byteLength <= EXPORT_BATCH_BYTES || spans.length === 1) {
-    if (bytes.byteLength > EXPORT_BATCH_BYTES) {
-      info(`Single OTLP span exceeds batch target: ${bytes.byteLength} bytes`);
-    }
-    yield spans;
-    return;
-  }
-  const middle = Math.floor(spans.length / 2);
-  yield* exportBatches(spans.slice(0, middle));
-  yield* exportBatches(spans.slice(middle));
+  return bytes.byteLength;
 }
-async function exportSpans(emitter, deadline) {
-  const spans = emitter.spans;
+function* exportBatches(spans) {
+  const ids = new Set(spans.map((s) => s.spanContext().spanId));
+  const isRoot = (s) => !s.parentSpanId || !ids.has(s.parentSpanId);
+  let batch = [];
+  let batchBytes = 0;
+  for (const span of [...spans.filter(isRoot), ...spans.filter((s) => !isRoot(s))]) {
+    const bytes = serializedBytes([span]);
+    if (batch.length > 0 && batchBytes + bytes > EXPORT_BATCH_BYTES) {
+      yield batch;
+      batch = [];
+      batchBytes = 0;
+    }
+    batch.push(span);
+    batchBytes += bytes;
+  }
+  if (batch.length > 0) {
+    yield batch;
+  }
+}
+function sleep(ms) {
+  return new Promise((resolve2) => setTimeout(resolve2, ms));
+}
+async function exportBatch(exporter, batch) {
+  let timer;
+  const timeout = new Promise((resolve2) => {
+    timer = setTimeout(
+      () => resolve2({ code: import_core3.ExportResultCode.FAILED, error: new Error("export timed out") }),
+      Math.round((EXPORT_TIMEOUT_S + 1) * 1e3)
+    );
+  });
+  try {
+    const result = await Promise.race([
+      new Promise((resolve2) => exporter.export(batch, resolve2)),
+      timeout
+    ]);
+    if (result.code !== import_core3.ExportResultCode.SUCCESS) {
+      info(`OTLP export failed (${batch.length} span(s)): ${result.error ?? "unknown error"}`);
+      return false;
+    }
+    debug(`OTLP export: ${batch.length} span(s)`);
+    return true;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function exportSpans(config, spans) {
   if (spans.length === 0) {
     return true;
   }
   const exporter = new import_exporter_trace_otlp_http.OTLPTraceExporter({
-    url: `${emitter.config.baseUrl}/v1/traces`,
-    headers: { Authorization: `Bearer ${emitter.config.apiKey}` },
+    url: `${config.baseUrl}/v1/traces`,
+    headers: { Authorization: `Bearer ${config.apiKey}` },
     timeoutMillis: Math.round(EXPORT_TIMEOUT_S * 1e3)
   });
   try {
     for (const batch of exportBatches(spans)) {
-      if (Date.now() >= deadline) {
-        info("OTLP export deadline reached; remaining batches will be retried");
+      let ok = await exportBatch(exporter, batch);
+      for (const delayMs of EXPORT_RETRY_DELAYS_MS) {
+        if (ok) {
+          break;
+        }
+        await sleep(delayMs);
+        ok = await exportBatch(exporter, batch);
+      }
+      if (!ok) {
         return false;
       }
-      const result = await new Promise((resolve2) => {
-        exporter.export(batch, resolve2);
-      });
-      if (result.code !== import_core3.ExportResultCode.SUCCESS) {
-        info(`OTLP export failed: ${result.error ?? "unknown error"}`);
-        return false;
-      }
-      debug(`OTLP export: ${batch.length} span(s)`);
     }
     return true;
   } catch (e) {
@@ -25893,21 +26035,6 @@ async function exportSpans(emitter, deadline) {
     try {
       await exporter.shutdown();
     } catch {
-    }
-  }
-}
-async function exportWithTimeout(emitter) {
-  const timeoutMs = Math.round((EXPORT_TIMEOUT_S + 1) * 1e3);
-  const deadline = Date.now() + timeoutMs;
-  let timer;
-  const timeout = new Promise((resolve2) => {
-    timer = setTimeout(() => resolve2(false), timeoutMs);
-  });
-  try {
-    return await Promise.race([exportSpans(emitter, deadline), timeout]);
-  } finally {
-    if (timer) {
-      clearTimeout(timer);
     }
   }
 }
@@ -25921,6 +26048,11 @@ var TurnAssemblyState = class {
   // Context not yet attached to a turn or step. Each context event is recorded
   // in exactly one turn's events (for replay of held turns) once attached.
   pendingContext = [];
+  // Base instructions from session_meta. Codex sends them ahead of the first
+  // model request unless the rollout records its own base-instructions
+  // message, so they wait for that request and are dropped if such a message
+  // arrives first.
+  sessionMetaBase = null;
   constructor(initialModel) {
     this.model = initialModel;
   }
@@ -25951,6 +26083,11 @@ function openStep(state, timestamp) {
   if (state.currentStep === null || state.stepClosed) {
     const context2 = takePendingContext(state);
     state.currentTurn.events.push(...context2);
+    if (state.sessionMetaBase !== null) {
+      state.currentTurn.contextMessages.unshift(state.sessionMetaBase.message);
+      state.currentTurn.events.unshift(state.sessionMetaBase);
+      state.sessionMetaBase = null;
+    }
     state.currentStep = {
       contextMessages: context2.map((e) => e.message),
       reasoningText: "",
@@ -25966,13 +26103,13 @@ function openStep(state, timestamp) {
   state.currentStep.lastModelTimestamp = timestamp;
   return state.currentStep;
 }
-function closeTurn(state, turns, final = false) {
+function closeTurn(state, turns, holdable = false) {
   const turn = state.currentTurn;
   if (turn === null) {
     return;
   }
   turn.model = state.model;
-  if (turn.steps.length === 0 && turn.contextMessages.length > 0 && (turn.completed || !final)) {
+  if (turn.steps.length === 0 && turn.contextMessages.length > 0 && (turn.completed || !holdable)) {
     const context2 = turn.events.filter((e) => e.kind === "context_message");
     turn.events = turn.events.filter((e) => e.kind !== "context_message");
     turn.contextMessages = [];
@@ -26022,8 +26159,12 @@ function handleEvent(event, state, turns) {
       }
       return;
     case "context_message":
+      if (event.message.origin === "session_meta") {
+        state.sessionMetaBase = event;
+        return;
+      }
       if (event.message.origin === "base_instructions") {
-        state.pendingContext = state.pendingContext.filter((e) => e.message.origin !== "session_meta");
+        state.sessionMetaBase = null;
       }
       state.pendingContext.push(event);
       state.stepClosed = true;
@@ -26097,14 +26238,15 @@ ${event.text}` : event.text;
     }
   }
 }
-function buildTurns(events, initialModel = null) {
+function buildTurns(events, initialModel = null, holdIncomplete = false) {
   const turns = [];
   const state = new TurnAssemblyState(initialModel);
   for (const event of events) {
     handleEvent(event, state, turns);
   }
-  closeTurn(state, turns, true);
-  return { turns, lastModel: state.model, pendingContext: state.pendingContext };
+  closeTurn(state, turns, holdIncomplete);
+  const pendingContext = state.sessionMetaBase ? [state.sessionMetaBase, ...state.pendingContext] : state.pendingContext;
+  return { turns, lastModel: state.model, pendingContext };
 }
 
 // src/emit.ts
@@ -26318,19 +26460,8 @@ function emitTurn(emitter, config, sessionId, turnNum, turn, transcriptPath, ses
   rootSpan.setAttributes({ [SPAN_OUTPUT_ATTR]: jsonDumps({ role: "assistant", content: finalAssistantText }) });
   rootSpan.end(getLatestTimestamp(turnEndTs, latestEnd, userTs));
 }
-function emitReadyTurns(emitter, config, sessionId, transcriptPath, turnsToEmit, sessionState, emitTurnFn = emitTurn) {
-  let emitted = 0;
-  for (const turn of turnsToEmit) {
-    const turnNum = sessionState.turnCount + emitted + 1;
-    try {
-      emitTurnFn(emitter, config, sessionId, turnNum, turn, transcriptPath, sessionState);
-    } catch (e) {
-      info(`emitTurn failed: ${e}`);
-      continue;
-    }
-    emitted += 1;
-  }
-  return emitted;
+function replayEvents(turn) {
+  return turn.model ? [{ kind: "turn_context", model: turn.model, timestamp: turn.userTimestamp }, ...turn.events] : turn.events;
 }
 function captureSessionMeta(events, sessionState) {
   if (sessionState.meta.threadId) {
@@ -26350,6 +26481,7 @@ function getNewTurnsFromRollout(transcriptPath, sessionState, flushIncompleteTur
     if (rows.length < ordinal) {
       sessionState.offset = 0;
       sessionState.buffer = "";
+      sessionState.lineCount = 0;
       return [[], sessionState];
     }
     rows = [first, ...rows.slice(ordinal)];
@@ -26360,7 +26492,7 @@ function getNewTurnsFromRollout(transcriptPath, sessionState, flushIncompleteTur
     sessionState.pendingTurnEvents = [];
   }
   captureSessionMeta(events, sessionState);
-  const { turns, lastModel, pendingContext } = buildTurns(events, sessionState.lastModel);
+  const { turns, lastModel, pendingContext } = buildTurns(events, sessionState.lastModel, !flushIncompleteTurns);
   sessionState.lastModel = lastModel;
   let firstIncomplete = turns.length;
   if (!flushIncompleteTurns) {
@@ -26372,7 +26504,7 @@ function getNewTurnsFromRollout(transcriptPath, sessionState, flushIncompleteTur
   return [turns.slice(0, firstIncomplete), sessionState];
 }
 var DEFAULT_COMPLETION_RETRY_DELAYS_MS = [100, 250, 500, 1e3, 2e3];
-function sleep(ms) {
+function sleep2(ms) {
   return new Promise((resolve2) => setTimeout(resolve2, ms));
 }
 function hasPendingTurn(events) {
@@ -26385,7 +26517,7 @@ function hasRenderablePendingTurn(events) {
 }
 async function emitNewTurnsFromRollout(emitter, config, sessionId, transcriptPath, opts = {}) {
   const flushIncompleteTurns = opts.flushIncompleteTurns ?? false;
-  const exportFn = opts.exportFn ?? exportWithTimeout;
+  const exportFn = opts.exportFn ?? exportSpans;
   const completionRetryDelaysMs = opts.completionRetryDelaysMs ?? DEFAULT_COMPLETION_RETRY_DELAYS_MS;
   return withStateLock(async () => {
     const state = loadHookState();
@@ -26398,7 +26530,7 @@ async function emitNewTurnsFromRollout(emitter, config, sessionId, transcriptPat
         if (turns.length > 0 || !hasPendingTurn(sessionState.pendingTurnEvents)) {
           break;
         }
-        await sleep(delayMs);
+        await sleep2(delayMs);
         [turns, sessionState] = getNewTurnsFromRollout(transcriptPath, sessionState, flushIncompleteTurns);
       }
       if (turns.length === 0 && hasRenderablePendingTurn(sessionState.pendingTurnEvents)) {
@@ -26410,16 +26542,26 @@ async function emitNewTurnsFromRollout(emitter, config, sessionId, transcriptPat
       saveSessionState(state, key, sessionState);
       return 0;
     }
-    const emitted = emitReadyTurns(emitter, config, sessionId, transcriptPath, turns, sessionState);
-    debug(`Built spans for ${emitted}/${turns.length} turn(s)`);
-    const exported = await exportFn(emitter);
-    if (!exported) {
-      info("OTLP export failed; keeping previous state so these turns are retried on the next hook run");
-      return 0;
+    let exported = 0;
+    for (const [i, turn] of turns.entries()) {
+      const turnNum = sessionState.turnCount + 1;
+      try {
+        emitTurn(emitter, config, sessionId, turnNum, turn, transcriptPath, sessionState);
+      } catch (e) {
+        emitter.takeSpans();
+        info(`emitTurn failed: ${e}`);
+        continue;
+      }
+      if (!await exportFn(config, emitter.takeSpans())) {
+        info(`OTLP export failed for turn ${turnNum}; ${turns.length - i} turn(s) kept for the next hook run`);
+        sessionState.pendingTurnEvents = [...turns.slice(i).flatMap(replayEvents), ...sessionState.pendingTurnEvents];
+        break;
+      }
+      sessionState.turnCount += 1;
+      exported += 1;
     }
-    sessionState.turnCount += emitted;
     saveSessionState(state, key, sessionState);
-    return emitted;
+    return exported;
   });
 }
 
@@ -26469,15 +26611,19 @@ function expandUser(p) {
   return p;
 }
 function getHookContext(payload) {
-  const sessionId = payload.session_id || payload["thread-id"] || payload["session-id"] || null;
+  const isSubagent = payload.hook_event_name === "SubagentStop";
+  const sessionId = isSubagent ? payload.agent_id : payload.session_id || payload["thread-id"] || payload["session-id"] || null;
   if (!sessionId || typeof sessionId !== "string") {
     debug("Missing session/thread id in payload; exiting.");
     return null;
   }
   let transcriptPath = null;
-  const rawPath = payload.transcript_path;
+  const rawPath = isSubagent ? payload.agent_transcript_path : payload.transcript_path;
   if (typeof rawPath === "string" && rawPath) {
     transcriptPath = path3.resolve(expandUser(rawPath));
+  } else if (isSubagent) {
+    debug("SubagentStop without agent_transcript_path; exiting.");
+    return null;
   } else {
     transcriptPath = findRolloutPathForThread(sessionId);
     if (transcriptPath) {

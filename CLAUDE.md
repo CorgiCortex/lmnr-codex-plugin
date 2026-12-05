@@ -10,14 +10,15 @@ Laminar observability hook for the OpenAI Codex CLI. Parses Codex rollout JSONL 
 - `src/codex-events.ts` — Codex raw-row decoder: line typing, content extraction, injected-user-text filtering, tool-call normalization, usage-key normalization, session metadata decoding.
 - `src/turns.ts` — pure state machine grouping decoded Codex events into turns (user message → steps → task_complete/turn_aborted).
 - `src/emit.ts` — turn → span-tree construction (root DEFAULT span + LLM spans per step + TOOL spans per call), Laminar association attributes, session-state orchestration under the state lock.
-- `src/tracer.ts` — OTel BasicTracerProvider with a collecting processor, OTLP/HTTP JSON export with Bearer auth and a hard timeout.
-- `src/state.ts` — per-session state (`offset`, `buffer`, `turnCount`, `pendingTurnEvents`, `lastModel`, `meta`), atomic writes, proper-lockfile locking. Legacy `pendingTurnRows` is decoded on load for migration only.
+- `src/data-refs.ts` — replaces base64 data URLs in parsed rollout rows with `image_ref` / `data_ref` references (sha256, mime, bytes, `<rollout>#L<line>`).
+- `src/tracer.ts` — OTel BasicTracerProvider with a collecting processor, per-span attribute byte cap, OTLP/HTTP JSON export (root-first ≤1 MiB batches, per-batch timeout, bounded retries) with Bearer auth.
+- `src/state.ts` — per-session state (`offset`, `buffer`, `lineCount`, `turnCount`, `pendingTurnEvents`, `lastModel`, `meta`), atomic writes, proper-lockfile locking. Legacy `pendingTurnRows` is decoded on load for migration only.
 - `src/logger.ts` — file logger with 5 MB rotation.
 - `src/types.ts`, `src/util.ts` — shared types and helpers.
 - `tests/` — `node:test` suites run via tsx (`npm test`).
 - `dist/hook.cjs` — committed esbuild bundle. This is the deployable artifact; rebuild (`npm run build`) and commit it with any `src/` change.
 - `.codex-plugin/plugin.json` — native Codex plugin manifest (`name`/`version`/`description` + `"hooks": "./hooks.json"`). The `hooks` path resolves relative to the plugin **root**, not to `.codex-plugin/`.
-- `hooks.json` — declares the `Stop` command hook. The command is `node "$PLUGIN_ROOT/dist/hook.cjs"` — see the packaging invariant below.
+- `hooks.json` — declares the `Stop` and `SubagentStop` command hooks. The command is `node "$PLUGIN_ROOT/dist/hook.cjs"` — see the packaging invariant below.
 - `.agents/plugins/marketplace.json` — marketplace manifest (`source: "./"`) so `codex plugin marketplace add <repo|owner/repo|ssh-url>` + `codex plugin add lmnr@lmnr` install the plugin.
 
 ## Rollout format notes (verified against openai/codex rust-v0.144.0)
@@ -30,11 +31,12 @@ Laminar observability hook for the OpenAI Codex CLI. Parses Codex rollout JSONL 
 - Turn boundaries come from `event_msg` payloads: `task_started`, `task_complete` (carries `last_agent_message`), `turn_aborted`.
 - `token_count` events carry `info.last_token_usage`; `input_tokens` already INCLUDES cached tokens (OpenAI convention), so `llm.usage.total_tokens = input + output` — do not add `cache_read` again.
 - Forked sessions copy history, so a rollout can contain multiple `session_meta` lines: **first one wins** (`captureSessionMeta`).
-- User messages beginning with `<environment_context>` / `<user_instructions>` (any case) are Codex-injected, not real prompts — filtered out.
+- User messages beginning with `<environment_context>` / `<user_instructions>` (any case) or `# AGENTS.md instructions` are Codex-injected, not real prompts — filtered out (recorded as context with `CODEX_LMNR_CAPTURE_INSTRUCTIONS`).
 
 ## Hook invocation modes
 
 - **Hooks system (>= 0.144):** JSON on stdin with `session_id`, `transcript_path`, `hook_event_name`. Only `Stop`/`SubagentStop` events trigger emission.
+- **`SubagentStop`** (thread-spawned subagents; verified on rust-v0.163.0 / v0.167.1 / v0.172.0 `run_turn_stop_hooks`): fires INSTEAD of `Stop` for subagent turns. Its `session_id`/`transcript_path` are the PARENT's, whose turn is usually still running — reading them would export the parent turn early. Use `agent_id` + `agent_transcript_path` (the subagent's own rollout) as the session id and rollout.
 - **Legacy `notify`:** JSON as the final argv argument, kebab-case keys (`thread-id`), no transcript path — the rollout is found by scanning `<CODEX_HOME>/sessions` (depth ≤ 3) for `rollout-*-<threadId>.jsonl`, newest mtime wins.
 
 ## Plugin packaging invariants — do not break these
@@ -45,7 +47,8 @@ Laminar observability hook for the OpenAI Codex CLI. Parses Codex rollout JSONL 
 ## Behavior invariants — do not break these
 
 - **Fail-open:** the hook must never break Codex. `main()` always resolves to exit code 0; top-level catch also exits 0. Errors go to `lmnr_hook.log` only.
-- **At-least-once export:** state (offset/turnCount) is persisted only AFTER a successful export. Duplicates on retry are acceptable; silent data loss is not.
+- **At-least-once export, per turn:** a turn is counted only after all of its spans are exported. On the first failed turn, it and the later turns go back into `pendingTurnEvents` (with a `turn_context` carrying their model) and are replayed next run; exported turns are never re-sent. Duplicates of a partially exported turn are acceptable; silent data loss is not.
+- **No inline binary:** base64 data URLs are replaced with references at read time (`parseRolloutLine`), and every span is capped at `SPAN_BYTE_LIMIT`, so one huge tool output can never block a session with HTTP 413.
 - **Per-turn emit failures** (malformed rows) are logged and the turn is skipped — it would fail identically on retry, so it must not poison the offset.
 - **Incomplete trailing turns** (no `task_complete` yet) trigger a short retry/poll window first, because `Stop` can fire just before Codex appends `task_complete` and one-shot `codex exec` may not invoke the hook again. If the turn already has renderable model output after the retry window, emit it without `task_complete`; a later lone completion row cannot duplicate it. User-only trailing turns are held via `pendingTurnEvents` and replayed on the next invocation, unless `flushIncompleteTurns` is set.
 - **Partial trailing lines:** the reader keeps an unterminated final line in `sessionState.buffer`, but `readNewJsonl` ALWAYS attempts to parse the buffered line on every read (a complete-but-unterminated row — often `task_complete` — is consumed; a genuinely partial line fails JSON.parse and stays buffered). This must be unconditional: the offset advances to EOF regardless, so once no more bytes are appended a gated flush would strand the row forever.
@@ -61,11 +64,11 @@ Laminar observability hook for the OpenAI Codex CLI. Parses Codex rollout JSONL 
 - `gen_ai.output.messages` uses the OTel GenAI semconv `{role, parts}` shape (`thinking`/`text`/`tool_call` parts) — NOT the OpenAI chat shape. Reasoning must render distinctly, and the frontend's `OpenAIAssistantMessageSchema` silently strips unknown keys, so a bare `reasoning` field on a chat-shaped message would be invisible. Input messages stay chat-shaped (`{role, content}`); the frontend parses input/output attrs independently.
 - Spans are backdated to rollout timestamps via explicit `startTime`/`endTime`.
 - The OTel JS OTLP/JSON serializer emits integer attribute values as JSON **numbers** (`{"intValue":10}`), not decimal strings; app-server accepts both. Keep the wire-format envelope test pinned.
-- Export is OTLP/HTTP **JSON** to `{base}/v1/traces` with `Authorization: Bearer <key>`, hard 5s timeout.
+- Export is OTLP/HTTP **JSON** to `{base}/v1/traces` with `Authorization: Bearer <key>`, one trace per export call, ≤1 MiB root-first batches, a hard 6s timeout per batch and two in-run retries.
 
 ## Testing
 
-- `npm test` (39 tests), `npm run typecheck`.
+- `npm test`, `npm run typecheck`.
 - CI runs `npm ci`, typecheck, tests, build, then `git diff --exit-code -- dist/` to catch committed bundle drift.
 - `emitNewTurnsFromRollout` takes an injectable `exportFn` so tests exercise the full pipeline without a network; `CODEX_LMNR_STATE_DIR` redirects state for test/e2e isolation.
 - For e2e against the local stack: craft a synthetic rollout under a fake `CODEX_HOME`, invoke `dist/hook.cjs` with a legacy-notify argv payload, then verify spans in ClickHouse (`spans`, and `traces_replacing` — ReplacingMergeTree, query with `FINAL`).

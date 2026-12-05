@@ -10,7 +10,8 @@ import {
   withStateLock,
   type SessionState,
 } from "./state.js";
-import { ASSOC_PREFIX, SPAN_OUTPUT_ATTR, exportWithTimeout, startSpan, TraceEmitter, type SpanHandle } from "./tracer.js";
+import type { ReadableSpan } from "@opentelemetry/sdk-trace-base";
+import { ASSOC_PREFIX, SPAN_OUTPUT_ATTR, exportSpans, startSpan, TraceEmitter, type SpanHandle } from "./tracer.js";
 import { buildTurns, type Step, type Turn } from "./turns.js";
 import type { Json, Row } from "./types.js";
 import { getLatestTimestamp, jsonDumps } from "./util.js";
@@ -292,30 +293,9 @@ export function emitTurn(
 }
 
 // ----------------- New turn emission orchestration -----------------
-export function emitReadyTurns(
-  emitter: TraceEmitter,
-  config: LaminarConfig,
-  sessionId: string,
-  transcriptPath: string,
-  turnsToEmit: Turn[],
-  sessionState: SessionState,
-  emitTurnFn: typeof emitTurn = emitTurn
-): number {
-  let emitted = 0;
-  for (const turn of turnsToEmit) {
-    const turnNum = sessionState.turnCount + emitted + 1;
-    try {
-      emitTurnFn(emitter, config, sessionId, turnNum, turn, transcriptPath, sessionState);
-    } catch (e) {
-      // Log at INFO so emit failures are visible without CODEX_LMNR_DEBUG=true.
-      // The failed turn is not counted, so turnCount only reflects turns whose
-      // spans were actually built.
-      info(`emitTurn failed: ${e}`);
-      continue;
-    }
-    emitted += 1;
-  }
-  return emitted;
+/** Events that rebuild a turn on replay, including the model it ran with. */
+function replayEvents(turn: Turn): CodexEvent[] {
+  return turn.model ? [{ kind: "turn_context", model: turn.model, timestamp: turn.userTimestamp }, ...turn.events] : turn.events;
 }
 
 /** Capture session metadata from the FIRST session_meta event (fork-copied history may carry more). */
@@ -346,6 +326,7 @@ export function getNewTurnsFromRollout(
       // The copy is not fully written yet; re-read from the start next time.
       sessionState.offset = 0;
       sessionState.buffer = "";
+      sessionState.lineCount = 0;
       return [[], sessionState];
     }
     rows = [first, ...rows.slice(ordinal)];
@@ -359,7 +340,7 @@ export function getNewTurnsFromRollout(
   }
   captureSessionMeta(events, sessionState);
 
-  const { turns, lastModel, pendingContext } = buildTurns(events, sessionState.lastModel);
+  const { turns, lastModel, pendingContext } = buildTurns(events, sessionState.lastModel, !flushIncompleteTurns);
   sessionState.lastModel = lastModel;
 
   // Hold back trailing turns that have not seen task_complete / turn_aborted
@@ -378,7 +359,7 @@ export function getNewTurnsFromRollout(
 
 export interface EmitNewTurnsOptions {
   flushIncompleteTurns?: boolean;
-  exportFn?: (emitter: TraceEmitter) => Promise<boolean>;
+  exportFn?: (config: LaminarConfig, spans: ReadableSpan[]) => Promise<boolean>;
   completionRetryDelaysMs?: number[];
 }
 
@@ -412,7 +393,7 @@ export async function emitNewTurnsFromRollout(
   opts: EmitNewTurnsOptions = {}
 ): Promise<number> {
   const flushIncompleteTurns = opts.flushIncompleteTurns ?? false;
-  const exportFn = opts.exportFn ?? exportWithTimeout;
+  const exportFn = opts.exportFn ?? exportSpans;
   const completionRetryDelaysMs = opts.completionRetryDelaysMs ?? DEFAULT_COMPLETION_RETRY_DELAYS_MS;
 
   return withStateLock(async () => {
@@ -449,20 +430,31 @@ export async function emitNewTurnsFromRollout(
       return 0;
     }
 
-    const emitted = emitReadyTurns(emitter, config, sessionId, transcriptPath, turns, sessionState);
-    debug(`Built spans for ${emitted}/${turns.length} turn(s)`);
-
-    // Only persist the advanced offset after a successful export; on failure
-    // the old state stays on disk so the next hook run re-reads the same bytes
-    // and retries.
-    const exported = await exportFn(emitter);
-    if (!exported) {
-      info("OTLP export failed; keeping previous state so these turns are retried on the next hook run");
-      return 0;
+    // Progress is per turn: a turn counts once all of its spans are exported.
+    // On the first failure that turn and the ones after it are kept as
+    // pending events and replayed on the next hook run; exported turns are
+    // never re-sent.
+    let exported = 0;
+    for (const [i, turn] of turns.entries()) {
+      const turnNum = sessionState.turnCount + 1;
+      try {
+        emitTurn(emitter, config, sessionId, turnNum, turn, transcriptPath, sessionState);
+      } catch (e) {
+        // Malformed rows fail identically on retry: log (INFO, visible without
+        // CODEX_LMNR_DEBUG) and skip the turn without counting it.
+        emitter.takeSpans();
+        info(`emitTurn failed: ${e}`);
+        continue;
+      }
+      if (!(await exportFn(config, emitter.takeSpans()))) {
+        info(`OTLP export failed for turn ${turnNum}; ${turns.length - i} turn(s) kept for the next hook run`);
+        sessionState.pendingTurnEvents = [...turns.slice(i).flatMap(replayEvents), ...sessionState.pendingTurnEvents];
+        break;
+      }
+      sessionState.turnCount += 1;
+      exported += 1;
     }
-
-    sessionState.turnCount += emitted;
     saveSessionState(state, key, sessionState);
-    return emitted;
+    return exported;
   });
 }

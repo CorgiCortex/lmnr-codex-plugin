@@ -6,8 +6,8 @@
  * Laminar as OpenTelemetry traces over OTLP/HTTP/JSON.
  *
  * Two invocation modes:
- *  - Hooks system (Codex >= 0.144): `[[hooks.Stop]]` command handler; JSON
- *    payload on stdin including `transcript_path`.
+ *  - Hooks system (Codex >= 0.144): `Stop` / `SubagentStop` command handler;
+ *    JSON payload on stdin including `transcript_path`.
  *  - Legacy `notify` config: `notify = [".../dist/hook.cjs"]`; JSON payload as
  *    the final argv argument (kebab-case, no transcript path — resolved by
  *    scanning ~/.codex/sessions for the thread id).
@@ -84,19 +84,31 @@ interface HookContext {
 /**
  * Resolve session id + rollout path from either payload shape:
  *  - hooks system: { session_id, transcript_path, hook_event_name, ... }
+ *  - SubagentStop: a thread-spawned subagent's turn ended. `session_id` /
+ *    `transcript_path` are the PARENT's (whose turn may still be running), so
+ *    the subagent's own `agent_id` / `agent_transcript_path` are used instead.
+ *    Codex fires only SubagentStop, never Stop, for such turns (verified on
+ *    rust-v0.163.0, rust-v0.167.1 and rust-v0.172.0 `run_turn_stop_hooks`), so each rollout
+ *    is read by exactly one hook kind.
  *  - legacy notify: { "type": "agent-turn-complete", "thread-id": ..., ... }
  */
 function getHookContext(payload: Row): HookContext | null {
-  const sessionId = payload.session_id || payload["thread-id"] || payload["session-id"] || null;
+  const isSubagent = payload.hook_event_name === "SubagentStop";
+  const sessionId = isSubagent
+    ? payload.agent_id
+    : payload.session_id || payload["thread-id"] || payload["session-id"] || null;
   if (!sessionId || typeof sessionId !== "string") {
     debug("Missing session/thread id in payload; exiting.");
     return null;
   }
 
   let transcriptPath: string | null = null;
-  const rawPath = payload.transcript_path;
+  const rawPath = isSubagent ? payload.agent_transcript_path : payload.transcript_path;
   if (typeof rawPath === "string" && rawPath) {
     transcriptPath = path.resolve(expandUser(rawPath));
+  } else if (isSubagent) {
+    debug("SubagentStop without agent_transcript_path; exiting.");
+    return null;
   } else {
     // Legacy notify carries no path; find the rollout by thread id.
     transcriptPath = findRolloutPathForThread(sessionId);
