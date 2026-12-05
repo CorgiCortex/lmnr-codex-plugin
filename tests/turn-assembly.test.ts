@@ -12,7 +12,7 @@ process.env.CODEX_LMNR_STATE_DIR = BASELINE_STATE_DIR;
 import { decodeCodexRows, mapUsage, parseArguments } from "../src/codex-events.js";
 import { getNewTurnsFromRollout } from "../src/emit.js";
 import { readNewJsonl } from "../src/rollout.js";
-import { getSessionState, SessionState } from "../src/state.js";
+import { SessionState } from "../src/state.js";
 import { buildTurns } from "../src/turns.js";
 import {
   agentMessageLines,
@@ -157,6 +157,23 @@ describe("buildTurns", () => {
     });
   });
 
+  it("takes each turn's model from its own turn_context, not the next turn's", () => {
+    const { turns } = buildTurnsFromRows([
+      turnContextLine("model-a"),
+      userMessageLine("q1"),
+      assistantMessageLine("a1"),
+      taskCompleteLine(),
+      turnContextLine("model-b"),
+      userMessageLine("q2"),
+      assistantMessageLine("a2"),
+      taskCompleteLine(),
+    ]);
+    assert.deepEqual(
+      turns.map((t) => t.model),
+      ["model-a", "model-b"]
+    );
+  });
+
   it("carries model across batches and marks aborted turns", () => {
     const first = buildTurnsFromRows([turnContextLine("gpt-5.2-codex"), userMessageLine("q1"), assistantMessageLine("a1"), taskCompleteLine()]);
     assert.equal(first.lastModel, "gpt-5.2-codex");
@@ -228,22 +245,6 @@ describe("parseArguments / mapUsage", () => {
   });
 });
 
-describe("state migration", () => {
-  it("decodes legacy pendingTurnRows into pendingTurnEvents on load", () => {
-    const state = getSessionState(
-      {
-        k: {
-          pendingTurnRows: [userMessageLine("q"), assistantMessageLine("a")],
-        },
-      },
-      "k"
-    );
-    assert.equal(state.pendingTurnEvents.length, 2);
-    assert.equal(state.pendingTurnEvents[0]!.kind, "user_message");
-    assert.equal(state.pendingTurnEvents[1]!.kind, "assistant_message");
-  });
-});
-
 describe("incremental rollout reading", () => {
   const writeRollout = (rows: any[], trailingNewline = true): string => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lmnr-codex-rollout-"));
@@ -270,7 +271,7 @@ describe("incremental rollout reading", () => {
     assert.deepEqual(batch[0].payload.output[0], { type: "image_ref", mime: "image/png", ...ref });
     assert.equal(
       batch[0].payload.output[1].text,
-      `saved ${JSON.stringify({ type: "data_ref", sha256, mime: "application/pdf", bytes: png.length, source: ref.source })} ok`
+      `saved [data_ref sha256=${sha256} mime=application/pdf bytes=${png.length} source=${ref.source}] ok`
     );
   });
 

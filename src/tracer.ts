@@ -172,8 +172,77 @@ function jsonBytes(s: string): number {
   return Buffer.byteLength(JSON.stringify(s), "utf-8");
 }
 
+function truncationMarker(original: string): string {
+  return (
+    `\n…[lmnr-codex-plugin: truncated, span exceeded ${SPAN_BYTE_LIMIT} bytes; ` +
+    `original ${original.length} chars, sha256 ${crypto.createHash("sha256").update(original, "utf-8").digest("hex")}]`
+  );
+}
+
+/** Longest prefix of `s` whose escaped JSON size is at most `maxBytes`. */
+function prefixWithinBytes(s: string, maxBytes: number): string {
+  const size = jsonBytes(s);
+  let keep = Math.floor((s.length * Math.max(0, maxBytes)) / size);
+  while (keep > 0 && jsonBytes(s.slice(0, keep)) > maxBytes) {
+    keep = Math.floor(keep * 0.9);
+  }
+  return s.slice(0, keep);
+}
+
+/** The longest string inside a parsed JSON value, with the slot holding it. */
+function longestString(value: Json): { holder: Json; key: string | number; text: string } | null {
+  let best: { holder: Json; key: string | number; text: string } | null = null;
+  const visit = (holder: Json) => {
+    for (const [k, v] of Object.entries(holder)) {
+      const key = Array.isArray(holder) ? Number(k) : k;
+      if (typeof v === "string") {
+        if (best === null || v.length > best.text.length) {
+          best = { holder, key, text: v };
+        }
+      } else if (typeof v === "object" && v !== null) {
+        visit(v);
+      }
+    }
+  };
+  visit(value);
+  return best;
+}
+
 /**
- * Truncate the largest string attributes until their total serialized size fits
+ * Shrink one attribute value to at most `budget` serialized bytes. JSON values
+ * (message lists, tool outputs) stay valid JSON: the longest strings inside are
+ * cut, each ending with a marker naming its original length and sha256.
+ */
+function capValue(value: string, budget: number): string {
+  let parsed: Json = null;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    // Plain text.
+  }
+  if (typeof parsed !== "object" || parsed === null) {
+    const marker = truncationMarker(value);
+    return prefixWithinBytes(value, budget - jsonBytes(marker)) + marker;
+  }
+  for (;;) {
+    const text = JSON.stringify(parsed);
+    const over = jsonBytes(text) - budget;
+    const longest = longestString(parsed);
+    if (over <= 0 || longest === null || longest.text.length === 0) {
+      return text;
+    }
+    const marker = truncationMarker(longest.text);
+    const cut = prefixWithinBytes(longest.text, jsonBytes(longest.text) - over - jsonBytes(marker)) + marker;
+    if (cut.length >= longest.text.length) {
+      // Only many small strings left (pathological): cut the text itself.
+      return prefixWithinBytes(text, budget - jsonBytes(marker)) + marker;
+    }
+    longest.holder[longest.key] = cut;
+  }
+}
+
+/**
+ * Shrink the largest string attributes until their total serialized size fits
  * SPAN_BYTE_LIMIT. Returns only the replaced attributes.
  */
 export function capSpanAttributes(spanName: string, attributes: Record<string, Json>): Record<string, string> {
@@ -194,19 +263,10 @@ export function capSpanAttributes(spanName: string, attributes: Record<string, J
     if (total <= SPAN_BYTE_LIMIT) {
       break;
     }
-    const value = attributes[key] as string;
     const size = sizes.get(key)!;
-    const marker =
-      `\n…[lmnr-codex-plugin: truncated, span exceeded ${SPAN_BYTE_LIMIT} bytes; ` +
-      `original ${value.length} chars, sha256 ${crypto.createHash("sha256").update(value, "utf-8").digest("hex")}]`;
-    const budget = Math.max(0, size - (total - SPAN_BYTE_LIMIT) - jsonBytes(marker) - key.length);
-    let keep = Math.floor((value.length * budget) / size);
-    while (keep > 0 && jsonBytes(value.slice(0, keep)) > budget) {
-      keep = Math.floor(keep * 0.9);
-    }
-    const truncated = value.slice(0, keep) + marker;
-    replaced[key] = truncated;
-    total += jsonBytes(truncated) + key.length - size;
+    const capped = capValue(attributes[key] as string, size - key.length - (total - SPAN_BYTE_LIMIT));
+    replaced[key] = capped;
+    total += jsonBytes(capped) + key.length - size;
   }
   info(`Span "${spanName}" exceeded ${SPAN_BYTE_LIMIT} bytes; truncated ${Object.keys(replaced).join(", ")}`);
   return replaced;
@@ -350,11 +410,11 @@ async function exportBatch(exporter: OTLPTraceExporter, batch: ReadableSpan[]): 
 
 /**
  * Export one trace's spans; true only after every batch succeeds. Each batch
- * has its own timeout and is retried a bounded number of times, so a large
- * turn can take as long as it needs while one failing batch costs at most
- * EXPORT_RETRY_DELAYS_MS.length + 1 attempts.
+ * has its own timeout, so a large turn can take as long as it needs. A failed
+ * batch is retried (at most EXPORT_RETRY_DELAYS_MS.length times) only while the
+ * run's deadline has not passed.
  */
-export async function exportSpans(config: LaminarConfig, spans: ReadableSpan[]): Promise<boolean> {
+export async function exportSpans(config: LaminarConfig, spans: ReadableSpan[], deadline: number): Promise<boolean> {
   if (spans.length === 0) {
     return true;
   }
@@ -367,7 +427,7 @@ export async function exportSpans(config: LaminarConfig, spans: ReadableSpan[]):
     for (const batch of exportBatches(spans)) {
       let ok = await exportBatch(exporter, batch);
       for (const delayMs of EXPORT_RETRY_DELAYS_MS) {
-        if (ok) {
+        if (ok || Date.now() + delayMs >= deadline) {
           break;
         }
         await sleep(delayMs);

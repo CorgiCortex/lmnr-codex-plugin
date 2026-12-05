@@ -26,6 +26,11 @@ function dataRef(mime: string, base64: string, source: string): DataRef {
   };
 }
 
+/**
+ * A value that is exactly one data URL becomes the DataRef object. Inside
+ * longer text (which may itself be JSON, e.g. function_call.arguments) it
+ * becomes a quote-free `[image_ref sha256=… mime=… bytes=… source=…]` marker.
+ */
 function replaceInString(s: string, source: string): Json {
   let whole: DataRef | null = null;
   const replaced = s.replace(DATA_URL, (match: string, mime: string, _params: string, base64: string) => {
@@ -33,7 +38,7 @@ function replaceInString(s: string, source: string): Json {
     if (match.length === s.length) {
       whole = ref;
     }
-    return JSON.stringify(ref);
+    return `[${ref.type} sha256=${ref.sha256} mime=${ref.mime} bytes=${ref.bytes} source=${ref.source}]`;
   });
   return whole ?? replaced;
 }

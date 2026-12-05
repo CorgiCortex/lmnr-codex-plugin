@@ -83,11 +83,9 @@ export function stateDir(): string {
 export function logFile(): string {
   return path.join(stateDir(), "lmnr_hook.log");
 }
-export function stateFile(): string {
-  return path.join(stateDir(), "lmnr_state.json");
-}
-export function lockFile(): string {
-  return path.join(stateDir(), "lmnr_state.lock");
+/** Per-session state files and their locks live here. */
+export function sessionsDir(): string {
+  return path.join(stateDir(), "sessions");
 }
 
 // README documents `1`/`true` as the accepted values for boolean flags.

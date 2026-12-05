@@ -156,9 +156,15 @@ function readNewJsonlIncremental(transcriptPath: string, sessionState: SessionSt
       const msgs: Row[] = [];
       let lineCount = sessionState.lineCount;
       let carry = Buffer.from(sessionState.buffer, "utf-8");
-      for (let pos = sessionState.offset; pos < fileSize; ) {
-        const chunk = Buffer.alloc(Math.min(READ_CHUNK_BYTES, fileSize - pos));
-        pos += fs.readSync(fd, chunk, 0, chunk.length, pos);
+      let pos = sessionState.offset;
+      while (pos < fileSize) {
+        const buf = Buffer.alloc(Math.min(READ_CHUNK_BYTES, fileSize - pos));
+        const n = fs.readSync(fd, buf, 0, buf.length, pos);
+        if (n === 0) {
+          break;
+        }
+        pos += n;
+        const chunk = buf.subarray(0, n);
         const data = carry.length > 0 ? Buffer.concat([carry, chunk]) : chunk;
         let start = 0;
         for (let nl = data.indexOf(0x0a, start); nl !== -1; nl = data.indexOf(0x0a, start)) {
@@ -179,7 +185,7 @@ function readNewJsonlIncremental(transcriptPath: string, sessionState: SessionSt
       }
       sessionState.buffer = carry.toString("utf-8");
       sessionState.lineCount = lineCount;
-      sessionState.offset = fileSize;
+      sessionState.offset = pos;
       return [msgs, sessionState];
     } finally {
       fs.closeSync(fd);

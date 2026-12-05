@@ -15,7 +15,7 @@ import { JsonTraceSerializer } from "@opentelemetry/otlp-transformer";
 import { decodeCodexRows } from "../src/codex-events.js";
 import type { LaminarConfig } from "../src/config.js";
 import { emitNewTurnsFromRollout, emitTurn, parseMcpToolName } from "../src/emit.js";
-import { getSessionState, getSessionStateKey, loadHookState, SessionState } from "../src/state.js";
+import { getSessionStateKey, loadSessionState, SessionState } from "../src/state.js";
 import { capSpanAttributes, exportSpans, SPAN_BYTE_LIMIT, TraceEmitter } from "../src/tracer.js";
 import { buildTurns } from "../src/turns.js";
 import {
@@ -238,12 +238,16 @@ describe("emitTurn span structure", () => {
 });
 
 describe("export size and batching", () => {
-  it("caps a span's attributes below the server body limit with a visible marker", () => {
-    const capped = capSpanAttributes("LLM Call 1", { "gen_ai.input.messages": "\"x".repeat(3 * 1024 * 1024), "gen_ai.system": "openai" });
+  it("caps a span below the server body limit, keeping JSON attributes valid", () => {
+    const big = '"x'.repeat(3 * 1024 * 1024);
+    const messages = JSON.stringify([{ role: "user", content: "short" }, { role: "tool", content: big, tool_call_id: "c1" }]);
+    const capped = capSpanAttributes("LLM Call 2", { "gen_ai.input.messages": messages, "gen_ai.system": "openai" });
     assert.deepEqual(Object.keys(capped), ["gen_ai.input.messages"]);
-    const value = capped["gen_ai.input.messages"]!;
-    assert.ok(Buffer.byteLength(JSON.stringify(value)) <= SPAN_BYTE_LIMIT);
-    assert.match(value, /\[lmnr-codex-plugin: truncated, span exceeded \d+ bytes; original 6291456 chars, sha256 [0-9a-f]{64}\]$/);
+    assert.ok(Buffer.byteLength(JSON.stringify(capped["gen_ai.input.messages"])) <= SPAN_BYTE_LIMIT);
+    const parsed = JSON.parse(capped["gen_ai.input.messages"]!);
+    assert.deepEqual(parsed[0], { role: "user", content: "short" });
+    assert.equal(parsed[1].tool_call_id, "c1");
+    assert.match(parsed[1].content, /\[lmnr-codex-plugin: truncated, span exceeded \d+ bytes; original 6291456 chars, sha256 [0-9a-f]{64}\]$/);
   });
 
   it("sends a trace root-first in requests of at most 1 MiB and retries a failed request", async () => {
@@ -275,7 +279,7 @@ describe("export size and batching", () => {
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     try {
       const port = (server.address() as any).port;
-      const ok = await exportSpans({ apiKey: "k", baseUrl: `http://127.0.0.1:${port}`, userId: null, metadata: {} }, spans);
+      const ok = await exportSpans({ apiKey: "k", baseUrl: `http://127.0.0.1:${port}`, userId: null, metadata: {} }, spans, Date.now() + 30_000);
       assert.equal(ok, true);
     } finally {
       server.close();
@@ -321,7 +325,7 @@ describe("emitNewTurnsFromRollout state handling", () => {
       let emitter = new TraceEmitter(config);
       let n = await emitNewTurnsFromRollout(emitter, config, SESSION_ID, file, { exportFn: async () => false });
       assert.equal(n, 0);
-      let sessionState = getSessionState(loadHookState(), getSessionStateKey(SESSION_ID, file));
+      let sessionState = loadSessionState(getSessionStateKey(SESSION_ID, file));
       assert.equal(sessionState.turnCount, 0);
       assert.ok(sessionState.pendingTurnEvents.length > 0);
 
@@ -329,7 +333,7 @@ describe("emitNewTurnsFromRollout state handling", () => {
       emitter = new TraceEmitter(config);
       n = await emitNewTurnsFromRollout(emitter, config, SESSION_ID, file, { exportFn: async () => true });
       assert.equal(n, 1);
-      sessionState = getSessionState(loadHookState(), getSessionStateKey(SESSION_ID, file));
+      sessionState = loadSessionState(getSessionStateKey(SESSION_ID, file));
       assert.equal(sessionState.turnCount, 1);
       assert.equal(sessionState.pendingTurnEvents.length, 0);
       assert.ok(sessionState.offset > 0);
@@ -358,7 +362,7 @@ describe("emitNewTurnsFromRollout state handling", () => {
         completionRetryDelaysMs: [10, 20, 30],
       });
       assert.equal(n, 1);
-      const sessionState = getSessionState(loadHookState(), getSessionStateKey(SESSION_ID, file));
+      const sessionState = loadSessionState(getSessionStateKey(SESSION_ID, file));
       assert.equal(sessionState.turnCount, 1);
       assert.equal(sessionState.pendingTurnEvents.length, 0);
     } finally {
@@ -377,7 +381,7 @@ describe("emitNewTurnsFromRollout state handling", () => {
         completionRetryDelaysMs: [1],
       });
       assert.equal(n, 1);
-      const sessionState = getSessionState(loadHookState(), getSessionStateKey(SESSION_ID, file));
+      const sessionState = loadSessionState(getSessionStateKey(SESSION_ID, file));
       assert.equal(sessionState.turnCount, 1);
       assert.equal(sessionState.pendingTurnEvents.length, 0);
     } finally {
@@ -419,6 +423,26 @@ describe("emitNewTurnsFromRollout state handling", () => {
       });
       assert.equal(n, 1);
       assert.deepEqual(sent, ["Codex - Turn 1 (5973b6c0)", "Codex - Turn 2 (5973b6c0)"]);
+    } finally {
+      process.env.CODEX_LMNR_STATE_DIR = BASELINE_STATE_DIR;
+    }
+  });
+
+  it("keeps turns for the next run once the run's time budget is spent", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "lmnr-codex-state-budget-"));
+    process.env.CODEX_LMNR_STATE_DIR = stateDir;
+    try {
+      const file = writeRollout([sessionMetaLine(), turnContextLine(), userMessageLine("q1"), assistantMessageLine("a1"), taskCompleteLine()]);
+      let calls = 0;
+      const exportFn = async () => {
+        calls += 1;
+        return true;
+      };
+      let n = await emitNewTurnsFromRollout(new TraceEmitter(config), config, SESSION_ID, file, { exportFn, deadline: Date.now() - 1 });
+      assert.equal(n, 0);
+      assert.equal(calls, 0);
+      n = await emitNewTurnsFromRollout(new TraceEmitter(config), config, SESSION_ID, file, { exportFn });
+      assert.equal(n, 1);
     } finally {
       process.env.CODEX_LMNR_STATE_DIR = BASELINE_STATE_DIR;
     }

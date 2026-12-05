@@ -2,14 +2,7 @@ import { decodeCodexRows, type CodexEvent, type ContextMessage, type ToolCall } 
 import type { LaminarConfig } from "./config.js";
 import { debug, info } from "./logger.js";
 import { parseTimestamp, readNewJsonl, truncateText } from "./rollout.js";
-import {
-  getSessionState,
-  getSessionStateKey,
-  loadHookState,
-  saveSessionState,
-  withStateLock,
-  type SessionState,
-} from "./state.js";
+import { getSessionStateKey, loadSessionState, saveSessionState, withSessionLock, type SessionState } from "./state.js";
 import type { ReadableSpan } from "@opentelemetry/sdk-trace-base";
 import { ASSOC_PREFIX, SPAN_OUTPUT_ATTR, exportSpans, startSpan, TraceEmitter, type SpanHandle } from "./tracer.js";
 import { buildTurns, type Step, type Turn } from "./turns.js";
@@ -359,11 +352,19 @@ export function getNewTurnsFromRollout(
 
 export interface EmitNewTurnsOptions {
   flushIncompleteTurns?: boolean;
-  exportFn?: (config: LaminarConfig, spans: ReadableSpan[]) => Promise<boolean>;
+  exportFn?: (config: LaminarConfig, spans: ReadableSpan[], deadline: number) => Promise<boolean>;
   completionRetryDelaysMs?: number[];
+  /** Epoch ms after which no new turn starts exporting (default: now + RUN_BUDGET_MS). */
+  deadline?: number;
 }
 
 const DEFAULT_COMPLETION_RETRY_DELAYS_MS = [100, 250, 500, 1000, 2000];
+// Codex waits for the hook, so one run is bounded; turns left over are kept
+// for the next run. The turn in flight at the deadline still finishes.
+export const RUN_BUDGET_MS = 30_000;
+// Turns kept for replay beyond this many serialized bytes are dropped (logged),
+// so a long outage cannot grow one session's state file without bound.
+const PENDING_TURNS_LIMIT_BYTES = 64 * 1024 * 1024;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -385,6 +386,38 @@ function hasRenderablePendingTurn(events: CodexEvent[]): boolean {
   );
 }
 
+/**
+ * Stop can fire before Codex appends task_complete; one-shot `codex exec` may
+ * not fire another hook. While the only new turn is still incomplete, briefly
+ * poll the rollout on a throwaway copy of the state (no lock held, nothing saved).
+ */
+async function waitForTurnCompletion(transcriptPath: string, key: string, delaysMs: number[]): Promise<void> {
+  let [turns, state] = getNewTurnsFromRollout(transcriptPath, loadSessionState(key));
+  for (const delayMs of delaysMs) {
+    if (turns.length > 0 || !hasPendingTurn(state.pendingTurnEvents)) {
+      return;
+    }
+    await sleep(delayMs);
+    [turns, state] = getNewTurnsFromRollout(transcriptPath, state);
+  }
+}
+
+/** Replay events of turns kept for the next run, up to PENDING_TURNS_LIMIT_BYTES. */
+function keptTurnEvents(turns: Turn[], firstTurnNum: number): CodexEvent[] {
+  const kept: CodexEvent[] = [];
+  let bytes = 0;
+  for (const [i, turn] of turns.entries()) {
+    const events = replayEvents(turn);
+    bytes += Buffer.byteLength(JSON.stringify(events), "utf-8");
+    if (bytes > PENDING_TURNS_LIMIT_BYTES) {
+      info(`Pending turns exceed ${PENDING_TURNS_LIMIT_BYTES} bytes; dropping turns ${firstTurnNum + i}..${firstTurnNum + turns.length - 1}`);
+      break;
+    }
+    kept.push(...events);
+  }
+  return kept;
+}
+
 export async function emitNewTurnsFromRollout(
   emitter: TraceEmitter,
   config: LaminarConfig,
@@ -394,67 +427,68 @@ export async function emitNewTurnsFromRollout(
 ): Promise<number> {
   const flushIncompleteTurns = opts.flushIncompleteTurns ?? false;
   const exportFn = opts.exportFn ?? exportSpans;
-  const completionRetryDelaysMs = opts.completionRetryDelaysMs ?? DEFAULT_COMPLETION_RETRY_DELAYS_MS;
+  const deadline = opts.deadline ?? Date.now() + RUN_BUDGET_MS;
+  const key = getSessionStateKey(sessionId, transcriptPath);
 
-  return withStateLock(async () => {
-    const state = loadHookState();
-    const key = getSessionStateKey(sessionId, transcriptPath);
-    let sessionState = getSessionState(state, key);
+  const exported = await exportLocked(true);
+  if (exported !== null) {
+    return exported;
+  }
+  // Only an incomplete turn so far: poll for its completion without holding
+  // the lock, then process whatever is there.
+  await waitForTurnCompletion(transcriptPath, key, opts.completionRetryDelaysMs ?? DEFAULT_COMPLETION_RETRY_DELAYS_MS);
+  return (await exportLocked(false))!;
 
-    let turns: Turn[];
-    [turns, sessionState] = getNewTurnsFromRollout(transcriptPath, sessionState, flushIncompleteTurns);
-    // Stop can fire before Codex appends task_complete. If the only thing we
-    // have is a held trailing turn, briefly poll the rollout before checkpointing
-    // the incomplete state; one-shot `codex exec` may not fire another hook.
-    if (!flushIncompleteTurns) {
-      for (const delayMs of completionRetryDelaysMs) {
-        if (turns.length > 0 || !hasPendingTurn(sessionState.pendingTurnEvents)) {
-          break;
-        }
-        await sleep(delayMs);
-        [turns, sessionState] = getNewTurnsFromRollout(transcriptPath, sessionState, flushIncompleteTurns);
+  /** Null (nothing saved) when `mayWait` and the only new turn is still incomplete. */
+  function exportLocked(mayWait: boolean): Promise<number | null> {
+    return withSessionLock(key, async () => {
+      let sessionState = loadSessionState(key);
+      let turns: Turn[];
+      [turns, sessionState] = getNewTurnsFromRollout(transcriptPath, sessionState, flushIncompleteTurns);
+      if (mayWait && !flushIncompleteTurns && turns.length === 0 && hasPendingTurn(sessionState.pendingTurnEvents)) {
+        return null;
       }
       // In one-shot `codex exec`, the only Stop hook can still beat the final
       // task_complete append by several seconds. If the held turn already has
       // renderable model output, emit it rather than stranding it forever; a
       // later lone task_complete row cannot form a duplicate turn without the
       // already-checkpointed user/model events.
-      if (turns.length === 0 && hasRenderablePendingTurn(sessionState.pendingTurnEvents)) {
+      if (!flushIncompleteTurns && turns.length === 0 && hasRenderablePendingTurn(sessionState.pendingTurnEvents)) {
         [turns, sessionState] = getNewTurnsFromRollout(transcriptPath, sessionState, true);
       }
-    }
-    // Skip turns with no model output at all (e.g. aborted before any response).
-    turns = turns.filter((t) => t.steps.length > 0 || t.lastAssistantText);
-    if (turns.length === 0) {
-      saveSessionState(state, key, sessionState);
-      return 0;
-    }
+      // Skip turns with no model output at all (e.g. aborted before any response).
+      turns = turns.filter((t) => t.steps.length > 0 || t.lastAssistantText);
 
-    // Progress is per turn: a turn counts once all of its spans are exported.
-    // On the first failure that turn and the ones after it are kept as
-    // pending events and replayed on the next hook run; exported turns are
-    // never re-sent.
-    let exported = 0;
-    for (const [i, turn] of turns.entries()) {
-      const turnNum = sessionState.turnCount + 1;
-      try {
-        emitTurn(emitter, config, sessionId, turnNum, turn, transcriptPath, sessionState);
-      } catch (e) {
-        // Malformed rows fail identically on retry: log (INFO, visible without
-        // CODEX_LMNR_DEBUG) and skip the turn without counting it.
-        emitter.takeSpans();
-        info(`emitTurn failed: ${e}`);
-        continue;
+      // Progress is per turn: a turn counts once all of its spans are exported.
+      // A failed turn, and turns left when the run's budget is spent, are kept
+      // as pending events and replayed next run; exported turns are never re-sent.
+      let exported = 0;
+      for (const [i, turn] of turns.entries()) {
+        const turnNum = sessionState.turnCount + 1;
+        if (Date.now() >= deadline) {
+          info(`Hook run budget spent; ${turns.length - i} turn(s) kept for the next hook run`);
+          sessionState.pendingTurnEvents = [...keptTurnEvents(turns.slice(i), turnNum), ...sessionState.pendingTurnEvents];
+          break;
+        }
+        try {
+          emitTurn(emitter, config, sessionId, turnNum, turn, transcriptPath, sessionState);
+        } catch (e) {
+          // Malformed rows fail identically on retry: log (INFO, visible without
+          // CODEX_LMNR_DEBUG) and skip the turn without counting it.
+          emitter.takeSpans();
+          info(`emitTurn failed: ${e}`);
+          continue;
+        }
+        if (!(await exportFn(config, emitter.takeSpans(), deadline))) {
+          info(`OTLP export failed for turn ${turnNum}; ${turns.length - i} turn(s) kept for the next hook run`);
+          sessionState.pendingTurnEvents = [...keptTurnEvents(turns.slice(i), turnNum), ...sessionState.pendingTurnEvents];
+          break;
+        }
+        sessionState.turnCount += 1;
+        exported += 1;
       }
-      if (!(await exportFn(config, emitter.takeSpans()))) {
-        info(`OTLP export failed for turn ${turnNum}; ${turns.length - i} turn(s) kept for the next hook run`);
-        sessionState.pendingTurnEvents = [...turns.slice(i).flatMap(replayEvents), ...sessionState.pendingTurnEvents];
-        break;
-      }
-      sessionState.turnCount += 1;
-      exported += 1;
-    }
-    saveSessionState(state, key, sessionState);
-    return exported;
-  });
+      saveSessionState(key, sessionState);
+      return exported;
+    });
+  }
 }

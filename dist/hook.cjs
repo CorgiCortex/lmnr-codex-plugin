@@ -85,14 +85,14 @@ var require_polyfills = __commonJS({
       fs6.fstatSync = statFixSync(fs6.fstatSync);
       fs6.lstatSync = statFixSync(fs6.lstatSync);
       if (fs6.chmod && !fs6.lchmod) {
-        fs6.lchmod = function(path4, mode, cb) {
+        fs6.lchmod = function(path5, mode, cb) {
           if (cb) process.nextTick(cb);
         };
         fs6.lchmodSync = function() {
         };
       }
       if (fs6.chown && !fs6.lchown) {
-        fs6.lchown = function(path4, uid, gid, cb) {
+        fs6.lchown = function(path5, uid, gid, cb) {
           if (cb) process.nextTick(cb);
         };
         fs6.lchownSync = function() {
@@ -159,9 +159,9 @@ var require_polyfills = __commonJS({
         };
       }(fs6.readSync);
       function patchLchmod(fs7) {
-        fs7.lchmod = function(path4, mode, callback) {
+        fs7.lchmod = function(path5, mode, callback) {
           fs7.open(
-            path4,
+            path5,
             constants.O_WRONLY | constants.O_SYMLINK,
             mode,
             function(err, fd) {
@@ -177,8 +177,8 @@ var require_polyfills = __commonJS({
             }
           );
         };
-        fs7.lchmodSync = function(path4, mode) {
-          var fd = fs7.openSync(path4, constants.O_WRONLY | constants.O_SYMLINK, mode);
+        fs7.lchmodSync = function(path5, mode) {
+          var fd = fs7.openSync(path5, constants.O_WRONLY | constants.O_SYMLINK, mode);
           var threw = true;
           var ret;
           try {
@@ -199,8 +199,8 @@ var require_polyfills = __commonJS({
       }
       function patchLutimes(fs7) {
         if (constants.hasOwnProperty("O_SYMLINK") && fs7.futimes) {
-          fs7.lutimes = function(path4, at, mt, cb) {
-            fs7.open(path4, constants.O_SYMLINK, function(er, fd) {
+          fs7.lutimes = function(path5, at, mt, cb) {
+            fs7.open(path5, constants.O_SYMLINK, function(er, fd) {
               if (er) {
                 if (cb) cb(er);
                 return;
@@ -212,8 +212,8 @@ var require_polyfills = __commonJS({
               });
             });
           };
-          fs7.lutimesSync = function(path4, at, mt) {
-            var fd = fs7.openSync(path4, constants.O_SYMLINK);
+          fs7.lutimesSync = function(path5, at, mt) {
+            var fd = fs7.openSync(path5, constants.O_SYMLINK);
             var ret;
             var threw = true;
             try {
@@ -331,11 +331,11 @@ var require_legacy_streams = __commonJS({
         ReadStream,
         WriteStream
       };
-      function ReadStream(path4, options) {
-        if (!(this instanceof ReadStream)) return new ReadStream(path4, options);
+      function ReadStream(path5, options) {
+        if (!(this instanceof ReadStream)) return new ReadStream(path5, options);
         Stream.call(this);
         var self2 = this;
-        this.path = path4;
+        this.path = path5;
         this.fd = null;
         this.readable = true;
         this.paused = false;
@@ -380,10 +380,10 @@ var require_legacy_streams = __commonJS({
           self2._read();
         });
       }
-      function WriteStream(path4, options) {
-        if (!(this instanceof WriteStream)) return new WriteStream(path4, options);
+      function WriteStream(path5, options) {
+        if (!(this instanceof WriteStream)) return new WriteStream(path5, options);
         Stream.call(this);
-        this.path = path4;
+        this.path = path5;
         this.fd = null;
         this.writable = true;
         this.flags = "w";
@@ -526,14 +526,14 @@ var require_graceful_fs = __commonJS({
       fs7.createWriteStream = createWriteStream;
       var fs$readFile = fs7.readFile;
       fs7.readFile = readFile;
-      function readFile(path4, options, cb) {
+      function readFile(path5, options, cb) {
         if (typeof options === "function")
           cb = options, options = null;
-        return go$readFile(path4, options, cb);
-        function go$readFile(path5, options2, cb2, startTime) {
-          return fs$readFile(path5, options2, function(err) {
+        return go$readFile(path5, options, cb);
+        function go$readFile(path6, options2, cb2, startTime) {
+          return fs$readFile(path6, options2, function(err) {
             if (err && (err.code === "EMFILE" || err.code === "ENFILE"))
-              enqueue([go$readFile, [path5, options2, cb2], err, startTime || Date.now(), Date.now()]);
+              enqueue([go$readFile, [path6, options2, cb2], err, startTime || Date.now(), Date.now()]);
             else {
               if (typeof cb2 === "function")
                 cb2.apply(this, arguments);
@@ -543,14 +543,14 @@ var require_graceful_fs = __commonJS({
       }
       var fs$writeFile = fs7.writeFile;
       fs7.writeFile = writeFile;
-      function writeFile(path4, data, options, cb) {
+      function writeFile(path5, data, options, cb) {
         if (typeof options === "function")
           cb = options, options = null;
-        return go$writeFile(path4, data, options, cb);
-        function go$writeFile(path5, data2, options2, cb2, startTime) {
-          return fs$writeFile(path5, data2, options2, function(err) {
+        return go$writeFile(path5, data, options, cb);
+        function go$writeFile(path6, data2, options2, cb2, startTime) {
+          return fs$writeFile(path6, data2, options2, function(err) {
             if (err && (err.code === "EMFILE" || err.code === "ENFILE"))
-              enqueue([go$writeFile, [path5, data2, options2, cb2], err, startTime || Date.now(), Date.now()]);
+              enqueue([go$writeFile, [path6, data2, options2, cb2], err, startTime || Date.now(), Date.now()]);
             else {
               if (typeof cb2 === "function")
                 cb2.apply(this, arguments);
@@ -561,14 +561,14 @@ var require_graceful_fs = __commonJS({
       var fs$appendFile = fs7.appendFile;
       if (fs$appendFile)
         fs7.appendFile = appendFile;
-      function appendFile(path4, data, options, cb) {
+      function appendFile(path5, data, options, cb) {
         if (typeof options === "function")
           cb = options, options = null;
-        return go$appendFile(path4, data, options, cb);
-        function go$appendFile(path5, data2, options2, cb2, startTime) {
-          return fs$appendFile(path5, data2, options2, function(err) {
+        return go$appendFile(path5, data, options, cb);
+        function go$appendFile(path6, data2, options2, cb2, startTime) {
+          return fs$appendFile(path6, data2, options2, function(err) {
             if (err && (err.code === "EMFILE" || err.code === "ENFILE"))
-              enqueue([go$appendFile, [path5, data2, options2, cb2], err, startTime || Date.now(), Date.now()]);
+              enqueue([go$appendFile, [path6, data2, options2, cb2], err, startTime || Date.now(), Date.now()]);
             else {
               if (typeof cb2 === "function")
                 cb2.apply(this, arguments);
@@ -599,31 +599,31 @@ var require_graceful_fs = __commonJS({
       var fs$readdir = fs7.readdir;
       fs7.readdir = readdir;
       var noReaddirOptionVersions = /^v[0-5]\./;
-      function readdir(path4, options, cb) {
+      function readdir(path5, options, cb) {
         if (typeof options === "function")
           cb = options, options = null;
-        var go$readdir = noReaddirOptionVersions.test(process.version) ? function go$readdir2(path5, options2, cb2, startTime) {
-          return fs$readdir(path5, fs$readdirCallback(
-            path5,
+        var go$readdir = noReaddirOptionVersions.test(process.version) ? function go$readdir2(path6, options2, cb2, startTime) {
+          return fs$readdir(path6, fs$readdirCallback(
+            path6,
             options2,
             cb2,
             startTime
           ));
-        } : function go$readdir2(path5, options2, cb2, startTime) {
-          return fs$readdir(path5, options2, fs$readdirCallback(
-            path5,
+        } : function go$readdir2(path6, options2, cb2, startTime) {
+          return fs$readdir(path6, options2, fs$readdirCallback(
+            path6,
             options2,
             cb2,
             startTime
           ));
         };
-        return go$readdir(path4, options, cb);
-        function fs$readdirCallback(path5, options2, cb2, startTime) {
+        return go$readdir(path5, options, cb);
+        function fs$readdirCallback(path6, options2, cb2, startTime) {
           return function(err, files) {
             if (err && (err.code === "EMFILE" || err.code === "ENFILE"))
               enqueue([
                 go$readdir,
-                [path5, options2, cb2],
+                [path6, options2, cb2],
                 err,
                 startTime || Date.now(),
                 Date.now()
@@ -694,7 +694,7 @@ var require_graceful_fs = __commonJS({
         enumerable: true,
         configurable: true
       });
-      function ReadStream(path4, options) {
+      function ReadStream(path5, options) {
         if (this instanceof ReadStream)
           return fs$ReadStream.apply(this, arguments), this;
         else
@@ -714,7 +714,7 @@ var require_graceful_fs = __commonJS({
           }
         });
       }
-      function WriteStream(path4, options) {
+      function WriteStream(path5, options) {
         if (this instanceof WriteStream)
           return fs$WriteStream.apply(this, arguments), this;
         else
@@ -732,22 +732,22 @@ var require_graceful_fs = __commonJS({
           }
         });
       }
-      function createReadStream(path4, options) {
-        return new fs7.ReadStream(path4, options);
+      function createReadStream(path5, options) {
+        return new fs7.ReadStream(path5, options);
       }
-      function createWriteStream(path4, options) {
-        return new fs7.WriteStream(path4, options);
+      function createWriteStream(path5, options) {
+        return new fs7.WriteStream(path5, options);
       }
       var fs$open = fs7.open;
       fs7.open = open;
-      function open(path4, flags, mode, cb) {
+      function open(path5, flags, mode, cb) {
         if (typeof mode === "function")
           cb = mode, mode = null;
-        return go$open(path4, flags, mode, cb);
-        function go$open(path5, flags2, mode2, cb2, startTime) {
-          return fs$open(path5, flags2, mode2, function(err, fd) {
+        return go$open(path5, flags, mode, cb);
+        function go$open(path6, flags2, mode2, cb2, startTime) {
+          return fs$open(path6, flags2, mode2, function(err, fd) {
             if (err && (err.code === "EMFILE" || err.code === "ENFILE"))
-              enqueue([go$open, [path5, flags2, mode2, cb2], err, startTime || Date.now(), Date.now()]);
+              enqueue([go$open, [path6, flags2, mode2, cb2], err, startTime || Date.now(), Date.now()]);
             else {
               if (typeof cb2 === "function")
                 cb2.apply(this, arguments);
@@ -1276,7 +1276,7 @@ var require_mtime_precision = __commonJS({
 var require_lockfile = __commonJS({
   "node_modules/proper-lockfile/lib/lockfile.js"(exports2, module2) {
     "use strict";
-    var path4 = require("path");
+    var path5 = require("path");
     var fs6 = require_graceful_fs();
     var retry = require_retry2();
     var onExit = require_signal_exit();
@@ -1287,7 +1287,7 @@ var require_lockfile = __commonJS({
     }
     function resolveCanonicalPath(file, options, callback) {
       if (!options.realpath) {
-        return callback(null, path4.resolve(file));
+        return callback(null, path5.resolve(file));
       }
       options.fs.realpath(file, callback);
     }
@@ -20014,9 +20014,9 @@ var require_getMachineId_linux = __commonJS({
     var api_1 = (init_esm(), __toCommonJS(esm_exports));
     async function getMachineId() {
       const paths = ["/etc/machine-id", "/var/lib/dbus/machine-id"];
-      for (const path4 of paths) {
+      for (const path5 of paths) {
         try {
-          const result = await fs_1.promises.readFile(path4, { encoding: "utf8" });
+          const result = await fs_1.promises.readFile(path5, { encoding: "utf8" });
           return result.trim();
         } catch (e) {
           api_1.diag.debug(`error reading machine id: ${e}`);
@@ -23409,7 +23409,7 @@ function appendRootPathToUrlIfNeeded(url) {
     return void 0;
   }
 }
-function appendResourcePathToUrl(url, path4) {
+function appendResourcePathToUrl(url, path5) {
   try {
     new URL(url);
   } catch (_a) {
@@ -23419,11 +23419,11 @@ function appendResourcePathToUrl(url, path4) {
   if (!url.endsWith("/")) {
     url = url + "/";
   }
-  url += path4;
+  url += path5;
   try {
     new URL(url);
   } catch (_b) {
-    diag2.warn("Configuration: Provided URL appended with '" + path4 + "' is not a valid URL, using 'undefined' instead of '" + url + "'");
+    diag2.warn("Configuration: Provided URL appended with '" + path5 + "' is not a valid URL, using 'undefined' instead of '" + url + "'");
     return void 0;
   }
   return url;
@@ -24999,7 +24999,7 @@ var require_src6 = __commonJS({
 // src/hook.ts
 var fs5 = __toESM(require("node:fs"), 1);
 var os2 = __toESM(require("node:os"), 1);
-var path3 = __toESM(require("node:path"), 1);
+var path4 = __toESM(require("node:path"), 1);
 
 // src/config.ts
 var fs2 = __toESM(require("node:fs"), 1);
@@ -25107,11 +25107,8 @@ function stateDir() {
 function logFile() {
   return path.join(stateDir(), "lmnr_hook.log");
 }
-function stateFile() {
-  return path.join(stateDir(), "lmnr_state.json");
-}
-function lockFile() {
-  return path.join(stateDir(), "lmnr_state.lock");
+function sessionsDir() {
+  return path.join(stateDir(), "sessions");
 }
 function flag(name) {
   return ["1", "true"].includes(opt(name).trim().toLowerCase());
@@ -25415,7 +25412,7 @@ function replaceInString(s, source) {
     if (match.length === s.length) {
       whole = ref;
     }
-    return JSON.stringify(ref);
+    return `[${ref.type} sha256=${ref.sha256} mime=${ref.mime} bytes=${ref.bytes} source=${ref.source}]`;
   });
   return whole ?? replaced;
 }
@@ -25477,7 +25474,7 @@ function truncateText(s, maxChars = MAX_CHARS) {
   ];
 }
 function findRolloutPathForThread(threadId) {
-  const sessionsDir = path2.join(codexHome(), "sessions");
+  const sessionsDir2 = path2.join(codexHome(), "sessions");
   const suffix = `-${threadId}.jsonl`;
   let newest = null;
   const walk = (dir, depth) => {
@@ -25504,7 +25501,7 @@ function findRolloutPathForThread(threadId) {
       }
     }
   };
-  walk(sessionsDir, 0);
+  walk(sessionsDir2, 0);
   return newest === null ? null : newest.path;
 }
 function flushBufferedRow(transcriptPath, sessionState) {
@@ -25548,9 +25545,15 @@ function readNewJsonlIncremental(transcriptPath, sessionState) {
       const msgs = [];
       let lineCount = sessionState.lineCount;
       let carry = Buffer.from(sessionState.buffer, "utf-8");
-      for (let pos = sessionState.offset; pos < fileSize; ) {
-        const chunk = Buffer.alloc(Math.min(READ_CHUNK_BYTES, fileSize - pos));
-        pos += fs3.readSync(fd, chunk, 0, chunk.length, pos);
+      let pos = sessionState.offset;
+      while (pos < fileSize) {
+        const buf = Buffer.alloc(Math.min(READ_CHUNK_BYTES, fileSize - pos));
+        const n = fs3.readSync(fd, buf, 0, buf.length, pos);
+        if (n === 0) {
+          break;
+        }
+        pos += n;
+        const chunk = buf.subarray(0, n);
         const data = carry.length > 0 ? Buffer.concat([carry, chunk]) : chunk;
         let start = 0;
         for (let nl = data.indexOf(10, start); nl !== -1; nl = data.indexOf(10, start)) {
@@ -25569,7 +25572,7 @@ function readNewJsonlIncremental(transcriptPath, sessionState) {
       }
       sessionState.buffer = carry.toString("utf-8");
       sessionState.lineCount = lineCount;
-      sessionState.offset = fileSize;
+      sessionState.offset = pos;
       return [msgs, sessionState];
     } finally {
       fs3.closeSync(fd);
@@ -25583,6 +25586,7 @@ function readNewJsonlIncremental(transcriptPath, sessionState) {
 // src/state.ts
 var crypto3 = __toESM(require("node:crypto"), 1);
 var fs4 = __toESM(require("node:fs"), 1);
+var path3 = __toESM(require("node:path"), 1);
 var import_proper_lockfile = __toESM(require_proper_lockfile(), 1);
 var SessionState = class {
   offset;
@@ -25593,9 +25597,9 @@ var SessionState = class {
   // Newline-terminated lines before offset (for data-ref line numbers).
   turnCount;
   // Turns already emitted for this session.
-  // Decoded events of an incomplete trailing turn (no task_complete / assistant
-  // output yet) held back so the next hook run replays them together with the
-  // rest of the turn.
+  // Decoded events replayed on the next run: an incomplete trailing turn, turns
+  // whose export failed or did not fit the run's time budget, and context not
+  // yet attached to a model request.
   pendingTurnEvents;
   // Model from the latest turn_context line; applied to turns whose own
   // turn_context landed in an earlier batch.
@@ -25611,103 +25615,79 @@ var SessionState = class {
     this.meta = init.meta ?? {};
   }
 };
-function loadHookState() {
-  try {
-    const file = stateFile();
-    if (!fs4.existsSync(file)) {
-      return {};
-    }
-    return JSON.parse(fs4.readFileSync(file, "utf-8"));
-  } catch {
-    return {};
-  }
-}
 function getSessionStateKey(sessionId, transcriptPath) {
   const raw = `${sessionId}::${transcriptPath}`;
   return crypto3.createHash("sha256").update(raw, "utf-8").digest("hex");
 }
-function getSessionState(globalState, key) {
-  const s = globalState[key] ?? {};
-  const pendingTurnEvents = Array.isArray(s.pendingTurnEvents) ? s.pendingTurnEvents : Array.isArray(s.pendingTurnRows) ? decodeCodexRows(s.pendingTurnRows) : [];
+function sessionFile(key) {
+  return path3.join(sessionsDir(), `${key}.json`);
+}
+function loadSessionState(key) {
+  let s;
+  try {
+    s = JSON.parse(fs4.readFileSync(sessionFile(key), "utf-8"));
+  } catch {
+    return new SessionState();
+  }
   return new SessionState({
     offset: Number(s.offset ?? 0),
     buffer: String(s.buffer ?? ""),
     lineCount: Number(s.lineCount ?? 0),
     turnCount: Number(s.turnCount ?? 0),
-    pendingTurnEvents,
+    pendingTurnEvents: Array.isArray(s.pendingTurnEvents) ? s.pendingTurnEvents : [],
     lastModel: typeof s.lastModel === "string" ? s.lastModel : null,
     meta: typeof s.meta === "object" && s.meta !== null ? s.meta : {}
   });
 }
-function updateSessionState(globalState, key, sessionState) {
-  globalState[key] = {
-    offset: sessionState.offset,
-    buffer: sessionState.buffer,
-    lineCount: sessionState.lineCount,
-    turnCount: sessionState.turnCount,
-    pendingTurnEvents: sessionState.pendingTurnEvents,
-    lastModel: sessionState.lastModel,
-    meta: sessionState.meta,
-    updated: (/* @__PURE__ */ new Date()).toISOString()
-  };
-}
-function saveHookState(state) {
-  try {
-    const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1e3;
-    for (const k of Object.keys(state)) {
-      const entry = state[k];
-      if (typeof entry !== "object" || entry === null) {
-        continue;
+var STATE_TTL_MS = 30 * 24 * 60 * 60 * 1e3;
+function pruneSessionFiles() {
+  const cutoff = Date.now() - STATE_TTL_MS;
+  for (const name of fs4.readdirSync(sessionsDir())) {
+    const file = path3.join(sessionsDir(), name);
+    try {
+      if (fs4.statSync(file).mtimeMs < cutoff) {
+        fs4.rmSync(file, { recursive: true, force: true });
       }
-      const updated = entry.updated;
-      if (typeof updated !== "string") {
-        continue;
-      }
-      const ts = Date.parse(updated);
-      if (Number.isNaN(ts)) {
-        continue;
-      }
-      if (ts < cutoff) {
-        delete state[k];
-      }
+    } catch {
     }
-    const file = stateFile();
-    fs4.mkdirSync(stateDir(), { recursive: true });
+  }
+}
+function saveSessionState(key, sessionState) {
+  try {
+    fs4.mkdirSync(sessionsDir(), { recursive: true });
+    pruneSessionFiles();
+    const file = sessionFile(key);
     const tmp = `${file}.tmp`;
-    fs4.writeFileSync(tmp, JSON.stringify(state, null, 2), "utf-8");
+    fs4.writeFileSync(tmp, JSON.stringify(sessionState), "utf-8");
     fs4.renameSync(tmp, file);
   } catch (e) {
     info(
-      `saveHookState failed: ${e}; state not persisted \u2014 already-exported turns may be re-emitted as duplicates on the next hook run`
+      `saveSessionState failed: ${e}; state not persisted \u2014 already-exported turns may be re-emitted as duplicates on the next hook run`
     );
   }
 }
-function saveSessionState(globalState, key, sessionState) {
-  updateSessionState(globalState, key, sessionState);
-  saveHookState(globalState);
-}
-async function withStateLock(fn) {
-  const lock = lockFile();
-  fs4.mkdirSync(stateDir(), { recursive: true });
-  try {
-    fs4.closeSync(fs4.openSync(lock, "a"));
-  } catch {
-    return fn();
-  }
-  let release = null;
+var LOCK_WAIT_MS = 2e4;
+async function withSessionLock(key, fn) {
+  fs4.mkdirSync(sessionsDir(), { recursive: true });
+  const lock = path3.join(sessionsDir(), `${key}.lock`);
+  fs4.closeSync(fs4.openSync(lock, "a"));
+  let release;
   try {
     release = await import_proper_lockfile.default.lock(lock, {
       realpath: false,
       stale: 3e4,
-      retries: { retries: 40, minTimeout: 50, maxTimeout: 50 }
+      retries: { retries: LOCK_WAIT_MS / 100, minTimeout: 100, maxTimeout: 100 }
     });
+  } catch (e) {
+    info(`Could not lock session state ${key} within ${LOCK_WAIT_MS} ms: ${e}`);
+    throw e;
+  }
+  try {
     return await fn();
   } finally {
-    if (release) {
-      try {
-        await release();
-      } catch {
-      }
+    try {
+      await release();
+    } catch {
     }
   }
 }
@@ -25869,6 +25849,60 @@ var SPAN_BYTE_LIMIT = 4 * 1024 * 1024;
 function jsonBytes(s) {
   return Buffer.byteLength(JSON.stringify(s), "utf-8");
 }
+function truncationMarker(original) {
+  return `
+\u2026[lmnr-codex-plugin: truncated, span exceeded ${SPAN_BYTE_LIMIT} bytes; original ${original.length} chars, sha256 ${crypto4.createHash("sha256").update(original, "utf-8").digest("hex")}]`;
+}
+function prefixWithinBytes(s, maxBytes) {
+  const size = jsonBytes(s);
+  let keep = Math.floor(s.length * Math.max(0, maxBytes) / size);
+  while (keep > 0 && jsonBytes(s.slice(0, keep)) > maxBytes) {
+    keep = Math.floor(keep * 0.9);
+  }
+  return s.slice(0, keep);
+}
+function longestString(value) {
+  let best = null;
+  const visit = (holder) => {
+    for (const [k, v] of Object.entries(holder)) {
+      const key = Array.isArray(holder) ? Number(k) : k;
+      if (typeof v === "string") {
+        if (best === null || v.length > best.text.length) {
+          best = { holder, key, text: v };
+        }
+      } else if (typeof v === "object" && v !== null) {
+        visit(v);
+      }
+    }
+  };
+  visit(value);
+  return best;
+}
+function capValue(value, budget) {
+  let parsed = null;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+  }
+  if (typeof parsed !== "object" || parsed === null) {
+    const marker = truncationMarker(value);
+    return prefixWithinBytes(value, budget - jsonBytes(marker)) + marker;
+  }
+  for (; ; ) {
+    const text = JSON.stringify(parsed);
+    const over = jsonBytes(text) - budget;
+    const longest = longestString(parsed);
+    if (over <= 0 || longest === null || longest.text.length === 0) {
+      return text;
+    }
+    const marker = truncationMarker(longest.text);
+    const cut = prefixWithinBytes(longest.text, jsonBytes(longest.text) - over - jsonBytes(marker)) + marker;
+    if (cut.length >= longest.text.length) {
+      return prefixWithinBytes(text, budget - jsonBytes(marker)) + marker;
+    }
+    longest.holder[longest.key] = cut;
+  }
+}
 function capSpanAttributes(spanName, attributes) {
   const sizes = /* @__PURE__ */ new Map();
   let total = 0;
@@ -25887,18 +25921,10 @@ function capSpanAttributes(spanName, attributes) {
     if (total <= SPAN_BYTE_LIMIT) {
       break;
     }
-    const value = attributes[key];
     const size = sizes.get(key);
-    const marker = `
-\u2026[lmnr-codex-plugin: truncated, span exceeded ${SPAN_BYTE_LIMIT} bytes; original ${value.length} chars, sha256 ${crypto4.createHash("sha256").update(value, "utf-8").digest("hex")}]`;
-    const budget = Math.max(0, size - (total - SPAN_BYTE_LIMIT) - jsonBytes(marker) - key.length);
-    let keep = Math.floor(value.length * budget / size);
-    while (keep > 0 && jsonBytes(value.slice(0, keep)) > budget) {
-      keep = Math.floor(keep * 0.9);
-    }
-    const truncated = value.slice(0, keep) + marker;
-    replaced[key] = truncated;
-    total += jsonBytes(truncated) + key.length - size;
+    const capped = capValue(attributes[key], size - key.length - (total - SPAN_BYTE_LIMIT));
+    replaced[key] = capped;
+    total += jsonBytes(capped) + key.length - size;
   }
   info(`Span "${spanName}" exceeded ${SPAN_BYTE_LIMIT} bytes; truncated ${Object.keys(replaced).join(", ")}`);
   return replaced;
@@ -26004,7 +26030,7 @@ async function exportBatch(exporter, batch) {
     clearTimeout(timer);
   }
 }
-async function exportSpans(config, spans) {
+async function exportSpans(config, spans, deadline) {
   if (spans.length === 0) {
     return true;
   }
@@ -26017,7 +26043,7 @@ async function exportSpans(config, spans) {
     for (const batch of exportBatches(spans)) {
       let ok = await exportBatch(exporter, batch);
       for (const delayMs of EXPORT_RETRY_DELAYS_MS) {
-        if (ok) {
+        if (ok || Date.now() + delayMs >= deadline) {
           break;
         }
         await sleep(delayMs);
@@ -26062,12 +26088,12 @@ function takePendingContext(state) {
   state.pendingContext = [];
   return pending;
 }
-function newTurn(userText, timestamp, event, context2) {
+function newTurn(userText, timestamp, event, context2, model) {
   return {
     contextMessages: context2.map((e) => e.message),
     userText,
     userTimestamp: timestamp,
-    model: null,
+    model,
     steps: [],
     lastAssistantText: "",
     endTimestamp: null,
@@ -26108,7 +26134,6 @@ function closeTurn(state, turns, holdable = false) {
   if (turn === null) {
     return;
   }
-  turn.model = state.model;
   if (turn.steps.length === 0 && turn.contextMessages.length > 0 && (turn.completed || !holdable)) {
     const context2 = turn.events.filter((e) => e.kind === "context_message");
     turn.events = turn.events.filter((e) => e.kind !== "context_message");
@@ -26154,7 +26179,7 @@ function handleEvent(event, state, turns) {
       return;
     case "turn_context":
       state.model = event.model;
-      if (state.currentTurn !== null) {
+      if (state.currentTurn !== null && !state.currentTurn.completed) {
         state.currentTurn.model = event.model;
       }
       return;
@@ -26171,7 +26196,7 @@ function handleEvent(event, state, turns) {
       return;
     case "user_message":
       closeTurn(state, turns);
-      state.currentTurn = newTurn(event.text, event.timestamp, event, takePendingContext(state));
+      state.currentTurn = newTurn(event.text, event.timestamp, event, takePendingContext(state), state.model);
       return;
     case "assistant_message": {
       const step = openStep(state, event.timestamp);
@@ -26504,6 +26529,8 @@ function getNewTurnsFromRollout(transcriptPath, sessionState, flushIncompleteTur
   return [turns.slice(0, firstIncomplete), sessionState];
 }
 var DEFAULT_COMPLETION_RETRY_DELAYS_MS = [100, 250, 500, 1e3, 2e3];
+var RUN_BUDGET_MS = 3e4;
+var PENDING_TURNS_LIMIT_BYTES = 64 * 1024 * 1024;
 function sleep2(ms) {
   return new Promise((resolve2) => setTimeout(resolve2, ms));
 }
@@ -26515,54 +26542,80 @@ function hasRenderablePendingTurn(events) {
     (event) => event.kind === "assistant_message" || event.kind === "reasoning" || event.kind === "tool_call" || event.kind === "tool_output" || event.kind === "token_usage"
   );
 }
+async function waitForTurnCompletion(transcriptPath, key, delaysMs) {
+  let [turns, state] = getNewTurnsFromRollout(transcriptPath, loadSessionState(key));
+  for (const delayMs of delaysMs) {
+    if (turns.length > 0 || !hasPendingTurn(state.pendingTurnEvents)) {
+      return;
+    }
+    await sleep2(delayMs);
+    [turns, state] = getNewTurnsFromRollout(transcriptPath, state);
+  }
+}
+function keptTurnEvents(turns, firstTurnNum) {
+  const kept = [];
+  let bytes = 0;
+  for (const [i, turn] of turns.entries()) {
+    const events = replayEvents(turn);
+    bytes += Buffer.byteLength(JSON.stringify(events), "utf-8");
+    if (bytes > PENDING_TURNS_LIMIT_BYTES) {
+      info(`Pending turns exceed ${PENDING_TURNS_LIMIT_BYTES} bytes; dropping turns ${firstTurnNum + i}..${firstTurnNum + turns.length - 1}`);
+      break;
+    }
+    kept.push(...events);
+  }
+  return kept;
+}
 async function emitNewTurnsFromRollout(emitter, config, sessionId, transcriptPath, opts = {}) {
   const flushIncompleteTurns = opts.flushIncompleteTurns ?? false;
   const exportFn = opts.exportFn ?? exportSpans;
-  const completionRetryDelaysMs = opts.completionRetryDelaysMs ?? DEFAULT_COMPLETION_RETRY_DELAYS_MS;
-  return withStateLock(async () => {
-    const state = loadHookState();
-    const key = getSessionStateKey(sessionId, transcriptPath);
-    let sessionState = getSessionState(state, key);
-    let turns;
-    [turns, sessionState] = getNewTurnsFromRollout(transcriptPath, sessionState, flushIncompleteTurns);
-    if (!flushIncompleteTurns) {
-      for (const delayMs of completionRetryDelaysMs) {
-        if (turns.length > 0 || !hasPendingTurn(sessionState.pendingTurnEvents)) {
-          break;
-        }
-        await sleep2(delayMs);
-        [turns, sessionState] = getNewTurnsFromRollout(transcriptPath, sessionState, flushIncompleteTurns);
+  const deadline = opts.deadline ?? Date.now() + RUN_BUDGET_MS;
+  const key = getSessionStateKey(sessionId, transcriptPath);
+  const exported = await exportLocked(true);
+  if (exported !== null) {
+    return exported;
+  }
+  await waitForTurnCompletion(transcriptPath, key, opts.completionRetryDelaysMs ?? DEFAULT_COMPLETION_RETRY_DELAYS_MS);
+  return await exportLocked(false);
+  function exportLocked(mayWait) {
+    return withSessionLock(key, async () => {
+      let sessionState = loadSessionState(key);
+      let turns;
+      [turns, sessionState] = getNewTurnsFromRollout(transcriptPath, sessionState, flushIncompleteTurns);
+      if (mayWait && !flushIncompleteTurns && turns.length === 0 && hasPendingTurn(sessionState.pendingTurnEvents)) {
+        return null;
       }
-      if (turns.length === 0 && hasRenderablePendingTurn(sessionState.pendingTurnEvents)) {
+      if (!flushIncompleteTurns && turns.length === 0 && hasRenderablePendingTurn(sessionState.pendingTurnEvents)) {
         [turns, sessionState] = getNewTurnsFromRollout(transcriptPath, sessionState, true);
       }
-    }
-    turns = turns.filter((t) => t.steps.length > 0 || t.lastAssistantText);
-    if (turns.length === 0) {
-      saveSessionState(state, key, sessionState);
-      return 0;
-    }
-    let exported = 0;
-    for (const [i, turn] of turns.entries()) {
-      const turnNum = sessionState.turnCount + 1;
-      try {
-        emitTurn(emitter, config, sessionId, turnNum, turn, transcriptPath, sessionState);
-      } catch (e) {
-        emitter.takeSpans();
-        info(`emitTurn failed: ${e}`);
-        continue;
+      turns = turns.filter((t) => t.steps.length > 0 || t.lastAssistantText);
+      let exported2 = 0;
+      for (const [i, turn] of turns.entries()) {
+        const turnNum = sessionState.turnCount + 1;
+        if (Date.now() >= deadline) {
+          info(`Hook run budget spent; ${turns.length - i} turn(s) kept for the next hook run`);
+          sessionState.pendingTurnEvents = [...keptTurnEvents(turns.slice(i), turnNum), ...sessionState.pendingTurnEvents];
+          break;
+        }
+        try {
+          emitTurn(emitter, config, sessionId, turnNum, turn, transcriptPath, sessionState);
+        } catch (e) {
+          emitter.takeSpans();
+          info(`emitTurn failed: ${e}`);
+          continue;
+        }
+        if (!await exportFn(config, emitter.takeSpans(), deadline)) {
+          info(`OTLP export failed for turn ${turnNum}; ${turns.length - i} turn(s) kept for the next hook run`);
+          sessionState.pendingTurnEvents = [...keptTurnEvents(turns.slice(i), turnNum), ...sessionState.pendingTurnEvents];
+          break;
+        }
+        sessionState.turnCount += 1;
+        exported2 += 1;
       }
-      if (!await exportFn(config, emitter.takeSpans())) {
-        info(`OTLP export failed for turn ${turnNum}; ${turns.length - i} turn(s) kept for the next hook run`);
-        sessionState.pendingTurnEvents = [...turns.slice(i).flatMap(replayEvents), ...sessionState.pendingTurnEvents];
-        break;
-      }
-      sessionState.turnCount += 1;
-      exported += 1;
-    }
-    saveSessionState(state, key, sessionState);
-    return exported;
-  });
+      saveSessionState(key, sessionState);
+      return exported2;
+    });
+  }
 }
 
 // src/hook.ts
@@ -26606,7 +26659,7 @@ function readHookPayload() {
 }
 function expandUser(p) {
   if (p === "~" || p.startsWith("~/")) {
-    return path3.join(os2.homedir(), p.slice(1));
+    return path4.join(os2.homedir(), p.slice(1));
   }
   return p;
 }
@@ -26620,7 +26673,7 @@ function getHookContext(payload) {
   let transcriptPath = null;
   const rawPath = isSubagent ? payload.agent_transcript_path : payload.transcript_path;
   if (typeof rawPath === "string" && rawPath) {
-    transcriptPath = path3.resolve(expandUser(rawPath));
+    transcriptPath = path4.resolve(expandUser(rawPath));
   } else if (isSubagent) {
     debug("SubagentStop without agent_transcript_path; exiting.");
     return null;

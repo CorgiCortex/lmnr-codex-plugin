@@ -61,12 +61,12 @@ function takePendingContext(state: TurnAssemblyState): ContextEvent[] {
   return pending;
 }
 
-function newTurn(userText: string, timestamp: Json, event: CodexEvent, context: ContextEvent[]): Turn {
+function newTurn(userText: string, timestamp: Json, event: CodexEvent, context: ContextEvent[], model: string | null): Turn {
   return {
     contextMessages: context.map((e) => e.message),
     userText,
     userTimestamp: timestamp,
-    model: null,
+    model,
     steps: [],
     lastAssistantText: "",
     endTimestamp: null,
@@ -115,7 +115,6 @@ function closeTurn(state: TurnAssemblyState, turns: Turn[], holdable = false): v
   if (turn === null) {
     return;
   }
-  turn.model = state.model;
   if (turn.steps.length === 0 && turn.contextMessages.length > 0 && (turn.completed || !holdable)) {
     // No model request carried this context (e.g. aborted before any output)
     // and none will; the next request still sees it, so hand it on.
@@ -167,8 +166,11 @@ function handleEvent(event: CodexEvent, state: TurnAssemblyState, turns: Turn[])
       // Session metadata is handled by the orchestrator.
       return;
     case "turn_context":
+      // Codex writes a turn's turn_context before its user message, and may
+      // repeat it mid-turn. Once a turn completed, a turn_context belongs to
+      // the next turn.
       state.model = event.model;
-      if (state.currentTurn !== null) {
+      if (state.currentTurn !== null && !state.currentTurn.completed) {
         state.currentTurn.model = event.model;
       }
       return;
@@ -186,7 +188,7 @@ function handleEvent(event: CodexEvent, state: TurnAssemblyState, turns: Turn[])
       return;
     case "user_message":
       closeTurn(state, turns);
-      state.currentTurn = newTurn(event.text, event.timestamp, event, takePendingContext(state));
+      state.currentTurn = newTurn(event.text, event.timestamp, event, takePendingContext(state), state.model);
       return;
     case "assistant_message": {
       const step = openStep(state, event.timestamp);
